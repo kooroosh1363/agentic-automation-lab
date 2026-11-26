@@ -235,6 +235,30 @@ This enterprise-oriented n8n workflow automates the Accounts Payable (AP) proces
 - **AI Anomaly Detection Too Strict**: If legitimate invoices are being flagged, refine the OpenAI system prompt to be more lenient or add a confidence score threshold in the Code node.
 
 
+
+## Verified Implementation Notes
+
+The checked-in `workflow.json` is an **inactive reference workflow**, not a production-ready payment or document-OCR system. Its actual behavior is narrower than the aspirational description above:
+
+- **Input contract:** The Webhook passes `invoice_text` to the OpenAI node. The current workflow does not download, decode, or attach PDF/image binary data, so a raw PDF or photo upload is not OCR-processed by this JSON as-is. An upstream document-to-text/OCR step or explicit binary-file handling is required.
+- **Extraction scope:** The prompt requests vendor name, invoice number, PO number, total, line items, and item sum. It does not request an invoice date, currency, tax ID, bank details, or payment details. Therefore future-date and those other checks are not implemented.
+- **Duplicate check:** The SQL query compares the extracted invoice number only. It does not include vendor identity, normalization, or a database-level concurrency-safe reservation. The README's example schema uses a globally unique invoice number, which may incorrectly collide across different vendors.
+- **SQL safety:** Duplicate lookup, approved-invoice insertion, and audit insertion interpolate extracted or AI-generated values directly into SQL. Use parameterized query parameters for every value; model output and invoice text must never be concatenated into SQL.
+- **Decision logic:** The Code node flags a duplicate, an AI-reported anomaly, or an item-sum/total difference greater than 0.01. It does not independently verify vendor legitimacy, PO matching, tax arithmetic, bank-account changes, or payment authorization.
+- **Audit coverage:** Only the flagged branch reaches the Slack alert and then the audit INSERT. Approved invoices are inserted into `processed_invoices` but are not written to `audit_log`; a Slack failure can also prevent the flagged audit INSERT from running.
+- **Payment boundary:** The approved branch only inserts a row with status `APPROVED`. There is no payment-provider/bank node, payment execution, or manager approval step in the current graph.
+
+### Safe pilot checklist
+
+1. Keep the workflow inactive until credentials, access controls, and the input contract are configured.
+2. Add a trusted file-ingestion/OCR stage and validate MIME type, file size, page count, and extraction quality before AI analysis.
+3. Treat AI extraction as untrusted candidate data. Validate required fields, numeric ranges, currency, dates, vendor identity, and totals deterministically.
+4. Parameterize all PostgreSQL queries and add vendor-scoped duplicate keys plus a concurrency-safe uniqueness constraint appropriate to the business.
+5. Write an audit event for **every** outcome (approved, flagged, and processing failure) independently of Slack delivery; restrict audit-table updates/deletes.
+6. Require human approval and a separate authorized payment integration before any real funds can move.
+7. Test valid invoices, duplicate invoices, cross-vendor invoice-number collisions, malformed input, SQL-special characters, unreadable scans, Slack outages, and concurrent submissions.
+
+
 ## License
 
 This project is licensed under the MIT License
