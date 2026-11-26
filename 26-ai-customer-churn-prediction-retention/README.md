@@ -235,6 +235,28 @@ This is an enterprise-oriented, multi-step n8n workflow designed to explore **Cu
 - **High API Costs**: If OpenAI costs are prohibitive, consider: (1) Running predictions weekly instead of daily, (2) Using GPT-3.5 for initial screening, (3) Implementing a rule-based pre-filter to only send high-potential churn candidates to AI.
 
 
+
+## Verified Implementation Notes
+
+The documentation above describes the intended retention scenario. The checked-in `workflow.json` is a reference workflow and is **inactive by default**. Review these implementation details before enabling it:
+
+- **Risk routing:** Both the High and Medium outputs currently connect to the Gmail node. Gmail then connects to Twilio, so both groups can receive SMS; this differs from the intended email-only Medium path.
+- **Seven-day escalation:** The IF node checks `has_responded_or_booked`, but the workflow does not populate that field or wait/query for seven days. A separate scheduled follow-up process and a reliable booking/response data source are required before escalation can work as described.
+- **Customer context:** The OpenAI node's output becomes the input to downstream nodes. Preserve and explicitly merge the original `customer_id`, `name`, `email`, and `phone` fields before using them in Gmail, Twilio, logging, or Slack.
+- **Database safety:** The prediction INSERT currently builds SQL by interpolating workflow values, including AI-generated offer text. Replace this with parameterized query values; never concatenate model output into SQL.
+- **Prediction meaning:** The OpenAI node returns an LLM-generated risk assessment from a prompt. It is not a trained, calibrated churn model, and its percentage should not be presented as a validated probability without evaluation against historical outcomes.
+- **Operational safeguards:** Before a live pilot, add consent and opt-out checks, offer/discount approval rules, duplicate-send protection, retry/error handling, and appropriate limits on batch size and message frequency.
+
+### Pre-activation checklist
+
+1. Import into a non-production n8n environment and configure credentials securely.
+2. Merge customer identity fields with the AI response and test every risk branch with representative sample records.
+3. Implement the actual seven-day follow-up query and verify the source of booking/response status.
+4. Parameterize database writes and test quotes, null values, and unusual AI-generated text.
+5. Verify consent, opt-out handling, sender identities, booking links, and duplicate prevention.
+6. Run a small monitored pilot; compare risk assessments with observed churn before relying on the scores.
+
+
 ## License
 
 This project is licensed under the MIT License.
