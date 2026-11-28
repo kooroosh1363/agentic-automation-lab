@@ -219,6 +219,33 @@ This is an enterprise-oriented, multi-step n8n workflow designed to automate the
 - **PostgreSQL Upsert Fails**: Verify that the `report_date` column in `bi_kpi_summary` is set as the PRIMARY KEY or has a UNIQUE constraint.
 
 
+
+## Verified Implementation Notes
+
+The checked-in `workflow.json` is an **inactive reference workflow**. Several descriptions above are design goals rather than behavior currently implemented. In particular:
+
+- **KPI values are partly hard-coded:** `churn_rate` is fixed at 2.5%, marketing spend is hard-coded as 5,000, `mrr` is assigned the period's total revenue, and `ltv` is a simplified annualized revenue-per-new-user estimate. These are illustrative calculations, not reliable production KPI definitions.
+- **New-user count is not actually a user count:** The source query uses `COUNT(*)` over `user_transactions`, so it counts transaction rows. It does not count distinct newly acquired users.
+- **Revenue can be double-counted:** The workflow adds aggregate PostgreSQL revenue to Stripe invoice payment amounts without reconciliation or a shared transaction identifier. If the same payments exist in both sources, the total is overstated.
+- **Stripe extraction is not incremental:** The request fetches only the first 100 matching events and does not apply the PostgreSQL watermark to Stripe's `created` range or paginate through additional results. Older events may be repeatedly included while later events are missed.
+- **Watermark boundary and consistency:** The database extract uses `created_at >= watermark`, which can re-read boundary records. More importantly, the same watermark update node is connected separately to Gmail and Slack; it is not an explicit “both deliveries succeeded” barrier. A successful channel may advance the watermark even if the other delivery fails.
+- **PostgreSQL output and report data:** The HTML generator reads its immediate input after the BI INSERT node. That INSERT has no `RETURNING` clause, so do not assume the KPI fields survive the database node. Preserve the calculated KPI object explicitly (for example, through a deliberate merge or a returning query) and test the actual node output.
+- **SQL safety:** The watermark, KPI values, and timestamps are interpolated into SQL strings. Use parameterized query values rather than expression-built SQL.
+- **HTML safety:** KPI values are interpolated into an HTML document without escaping. Escape untrusted text and validate numeric fields before generating the report.
+- **KPI definitions:** CAC, LTV, MRR, and churn require agreed business definitions, appropriate source tables, time windows, cohort logic, and currency handling. The current workflow does not implement those complete definitions.
+
+### Production-readiness checklist
+
+1. Define each KPI precisely, including currency, timezone, reporting window, cohort, and source of truth.
+2. Count distinct users rather than transaction rows; reconcile Stripe payments against internal transactions using stable payment/invoice IDs.
+3. Implement Stripe pagination and a Stripe-specific incremental cursor (or a durable event ledger with idempotent upserts).
+4. Use a safe watermark strategy with a deliberate overlap window and deduplication; advance it only after the complete extract, load, and required delivery steps succeed.
+5. Preserve KPI data across the PostgreSQL load node and verify the actual output contract of every n8n node.
+6. Parameterize all database queries and HTML-escape any values inserted into the report.
+7. Add retries, error branches, delivery status tracking, and tests for partial Gmail/Slack failures, API pagination, duplicate events, and reruns.
+8. Keep the workflow inactive until credentials, recipients, dashboard URLs, access controls, and sample-data validation are complete.
+
+
 ## License
 
 This project is licensed under the MIT License
