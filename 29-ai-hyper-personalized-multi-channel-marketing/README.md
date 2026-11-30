@@ -241,6 +241,33 @@ This enterprise-oriented n8n workflow implements an intelligent, multi-step drip
 - **AI Content Quality Issues**: If generated content doesn't match your brand voice, refine the system prompt with more specific examples and tone guidelines.
 
 
+
+## Verified Implementation Notes
+
+The checked-in `workflow.json` is an **inactive reference workflow**. The intended campaign journey is documented above, but several production requirements are not implemented in the exported graph:
+
+- **Email engagement tracking is external and absent:** The workflow reads `email_opened` and `email_clicked`, but contains no tracking webhook or provider event integration that updates those fields. Without a separate, verified integration, the 48-hour decision may be based on stale defaults.
+- **The IF node is a presence check:** The PostgreSQL engagement query already filters for `email_opened = false` and `email_clicked = false`. The IF node then only checks whether `user_id` is non-empty; it does not independently evaluate engagement metrics.
+- **Campaign context may be lost between nodes:** The status-update and Twilio nodes are followed by nodes that expect fields such as `user_id`, `name`, `phone`, and `email`. Database and messaging nodes may return their own output shape rather than preserving the original item. Explicitly merge/preserve the customer context and verify each node's real output before relying on downstream expressions.
+- **AI output is trusted too directly:** The Code node parses the model response with `JSON.parse` but does not validate required keys, types, length limits, or safe content. Malformed or unexpected model output can stop the run or produce unsuitable outreach.
+- **SQL values are interpolated:** User IDs are inserted directly into PostgreSQL query strings. Use parameterized query values for every dynamic value.
+- **No consent or suppression gate exists:** The fetch query does not check marketing consent, unsubscribe status, SMS consent, regional eligibility, or contact-frequency limits. A successful email send is not proof of permission to send an SMS.
+- **Sales handoff is not a qualification model:** Every record returned by the final query (status `sms_sent` and `has_purchased = false`) is marked `sales_qualified`. No lead score, sales-fit threshold, or human approval is applied.
+- **No durable send/idempotency ledger:** The daily query selects users with status `new`, but the workflow has no explicit per-channel idempotency key, retry policy, or atomic claim/lock. Concurrent executions and ambiguous provider timeouts can lead to duplicate outreach.
+- **Example endpoints and sender values are placeholders:** The Twilio sender number, start URL, and Slack channel must be replaced and verified. The workflow should remain inactive until all credentials and destinations are checked.
+
+### Safe activation checklist
+
+1. Implement and test a trusted email event integration that updates opens/clicks; document its limitations (including privacy-related image blocking).
+2. Add consent, unsubscribe/suppression, country-specific eligibility, quiet-hour, and per-channel frequency checks before every send.
+3. Preserve customer and campaign identifiers across Gmail, PostgreSQL, Wait, Twilio, and Slack nodes; inspect execution data for both single-item and multi-item runs.
+4. Validate the AI JSON schema and enforce subject/body length, allowed tone values, brand rules, and content-safety checks before sending.
+5. Parameterize all SQL statements and use atomic campaign claims plus unique send records to prevent duplicate messages.
+6. Add retry/error branches and record provider message IDs and delivery outcomes; distinguish attempted, accepted, delivered, bounced, and failed states.
+7. Define sales qualification criteria explicitly rather than treating every non-purchaser as sales-qualified.
+8. Test opened, clicked, purchased, unsubscribed, missing-phone, malformed-AI-output, provider-timeout, and concurrent-run scenarios before enabling the daily schedule.
+
+
 ## License
 
 This project is licensed under the MIT License
