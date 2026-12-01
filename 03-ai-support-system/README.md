@@ -4,72 +4,55 @@
 ![Platform](https://img.shields.io/badge/Platform-n8n-FF6D5A)
 ![Status](https://img.shields.io/badge/Status-Educational_Reference-6C757D)
 
-> **Scope:** This repository contains an educational n8n workflow, **not** a verified production-ready ticketing service. Review its actual node output, credentials, data protection, and failure handling before connecting real customers.
+> **Implementation boundary:** This is an educational n8n workflow, not a production-ready ticketing service. This README describes the exported workflow and its limitations; it does not claim that the workflow has been deployed or successfully executed.
 
 ## Overview
 
-The [n8n workflow](workflow.json) receives a support-ticket POST request, submits the message to an OpenAI node configured with model ID `gpt-4`, and attempts to classify the ticket by category and urgency. It sends an urgent alert to Slack **or** a non-urgent confirmation email, appends the ticket to a Google Sheet, and returns a JSON webhook response.
+The workflow accepts a support-ticket POST request, asks an OpenAI node (configured with model ID GPT-4) to classify the ticket, routes urgent tickets to Slack and non-urgent tickets to an email acknowledgment, appends the ticket to Google Sheets, and returns a webhook response.
 
-**Routing detail:** Only the `urgent` branch goes to Slack. Both `normal` and `low` priority fall through the **non-urgent** email branch. Urgent tickets are **not** sent the customer-confirmation email by the current workflow.
+Its central idea is to use an AI-generated priority label to select a notification path while retaining a shared ticket record.
 
-## Workflow diagram
+**Important routing behavior:** Only the urgent branch reaches Slack. Both normal and low priorities use the non-urgent email branch. The current workflow does not send the customer-confirmation email on the urgent path.
 
-```text
-POST /support-ticket
-       |
-       v
-AI Ticket Analysis (OpenAI, model ID: gpt-4)
-       |
-       v
-Check Priority (parsed priority == "urgent")
-       | true                         | false
-       v                              v
-Slack Alert                    Send Email Response
-       \                              /
-        \                            /
-         v                          v
-          Save to Database (Google Sheets)
-                       |
-                       v
-               Respond to Webhook
-```
+## Workflow at a glance
 
 ![Workflow diagram](screenshots/workflow-diagram.png)
 
-### Node contract
+```mermaid
+flowchart TD
+    A[POST /support-ticket] --> B[AI Ticket Analysis]
+    B --> C{Priority is urgent?}
+    C -->|Yes| D[Slack Alert]
+    C -->|No: normal or low| E[Send Email Response]
+    D --> F[Save to Google Sheets]
+    E --> F
+    F --> G[Respond to Webhook]
+```
 
-| Node | Behavior in the exported JSON |
-| --- | --- |
-| `Webhook` | Accepts `POST` requests at path `support-ticket`; configured to use a response node. |
-| `AI Ticket Analysis` | Asks for JSON containing `category` and `priority`; configured with model ID `gpt-4` and temperature `0.3`. |
-| `Check Priority` | Evaluates `JSON.parse($json.message.content).priority` against `urgent`. |
-| `Slack Alert` | True branch: sends an alert to `#urgent-support`. |
-| `Send Email Response` | False branch: sends an acknowledgment to the ticket's `customer_email`. |
-| `Save to Database` | Both branches converge on a Google Sheets insert into tab `Tickets`. |
-| `Respond to Webhook` | Attempts to return a JSON success payload after the sheet insert. |
+### Node responsibilities
 
-## Requirements and credentials
+| Node | Current behavior |
+|---|---|
+| Webhook | Receives a POST request at support-ticket and uses a response node. |
+| AI Ticket Analysis | Requests JSON with category and priority; configured for model ID GPT-4 and temperature 0.3. |
+| Check Priority | Parses the model response and checks whether priority equals urgent. |
+| Slack Alert | Sends the urgent branch to #urgent-support. |
+| Send Email Response | Sends an acknowledgment to the customer on the non-urgent branch. |
+| Save to Database | Both notification branches converge on a Google Sheets insert into the Tickets tab. |
+| Respond to Webhook | Attempts to return a JSON success response after the Sheets step. |
 
-- A compatible n8n instance and working credentials for **OpenAI**, **Slack**, **SMTP email**, and **Google Sheets**.
-- A Google spreadsheet with an accessible tab named exactly `Tickets`.
-- A Slack channel for urgent alerts (the export uses `#urgent-support`).
-- A configured, authorized sender email address (the export contains the placeholder `support@yourcompany.com`).
-- A **private test environment** with synthetic ticket data. OpenAI node output and webhook request-body shapes can vary with n8n/node versions.
+## Request contract
 
-**Privacy:** Support messages can contain personal data. This workflow sends ticket content to an external AI provider, transmits urgent ticket details to Slack, and stores records in Google Sheets. Do not send real personal or sensitive information until access controls, retention, provider policies, and authorization have been reviewed.
+The exported workflow expressions refer to these fields:
 
-## Test request and expected fields
+| Field | Synthetic example | Purpose |
+|---|---|---|
+| ticket_id | DEMO-0001 | Ticket identifier and record correlation |
+| customer_name | Example Customer | Notification context |
+| customer_email | test@example.com | Email recipient |
+| message | My demo order page returns an error. | AI classification and ticket record |
 
-The workflow's expressions refer to the following fields from the `Webhook` node:
-
-| Field | Example (synthetic) | Used for |
-| --- | --- | --- |
-| `ticket_id` | `DEMO-0001` | Ticket identifier, sheet record, webhook response |
-| `customer_name` | `Example Customer` | Slack alert or email greeting |
-| `customer_email` | `test@example.com` | Slack alert or email recipient |
-| `message` | `My demo order page returns an error.` | AI analysis, Slack alert, sheet record |
-
-Example payload for a **controlled local test**:
+Example payload for a controlled test:
 
 ```json
 {
@@ -80,9 +63,7 @@ Example payload for a **controlled local test**:
 }
 ```
 
-The exported expressions expect these fields directly on the Webhook node's JSON item. **This is an unverified assumption:** n8n Webhook versions commonly expose incoming request data under `body`. Inspect the Webhook node's execution output and adapt the field references or normalize the input if necessary. The example above is not a guarantee that the imported workflow will operate without adjustment.
-
-For a manual request after starting the n8n test webhook, use the actual **Test URL copied from your n8n editor**:
+Send it to the Test URL copied from your own n8n editor:
 
 ```bash
 curl --request POST "$N8N_TEST_WEBHOOK_URL" \
@@ -90,71 +71,150 @@ curl --request POST "$N8N_TEST_WEBHOOK_URL" \
   --data '{"ticket_id":"DEMO-0001","customer_name":"Example Customer","customer_email":"test@example.com","message":"My demo order page returns an error."}'
 ```
 
-Set `N8N_TEST_WEBHOOK_URL` in your shell first; never publish your live webhook URL or credentials.
+Set N8N_TEST_WEBHOOK_URL in your shell first. Do not publish a live webhook URL.
 
-## Google Sheets schema
+### Input-shape caveat
 
-Create a sheet tab named `Tickets` with these column headers, matching the insert mapping in [`workflow.json`](workflow.json):
+The current expressions refer to fields directly on the Webhook node's JSON item. Depending on the n8n Webhook node/version, incoming request fields may instead be nested under body. Inspect the actual Webhook execution output and normalize the payload or update downstream expressions consistently before testing the full flow. The example request is illustrative, not a guarantee that the current export will run without adjustment.
 
-| Column | Value written by workflow |
-| --- | --- |
-| `ticket_id` | Incoming ticket identifier |
-| `customer_name` | Incoming customer name |
-| `customer_email` | Incoming customer email |
-| `message` | Incoming support message |
-| `category` | Parsed AI category |
-| `priority` | Parsed AI priority |
-| `status` | Literal `Open` |
-| `created_at` | n8n expression `$now.toISO()` |
+## AI classification contract
 
-The requested AI categories are `technical`, `billing`, and `general`. The requested priorities are `urgent`, `normal`, and `low`. These values are prompt instructions, **not enforced by an explicit output schema** in this export.
+The prompt asks the model to return:
 
-## Setup and manual verification
+```json
+{
+  "category": "technical | billing | general",
+  "priority": "urgent | normal | low"
+}
+```
 
-1. Import [`workflow.json`](workflow.json) into n8n and confirm that all seven nodes and both priority branches appear.
-2. Attach the OpenAI credential, confirm the configured model and node version are available, and inspect the actual OpenAI output structure.
-3. Configure the Slack credential and change `#urgent-support` if the intended team channel is different.
-4. Configure an SMTP credential and replace the placeholder sender email with an authorized address. The email currently promises a response **within 24 hours**; change this wording unless your team can honor that commitment.
-5. Replace `YOUR_GOOGLE_SHEET_ID`, configure the Google Sheets credential, create the `Tickets` headers, and verify the insert mapping.
-6. Enable a test webhook (not a public production endpoint), submit synthetic data, and inspect the `Webhook` JSON fields. Correct any `body` versus top-level field mismatches before proceeding.
-7. Check whether OpenAI returns parseable JSON in the exact location `$json.message.content` used by the downstream expressions. The workflow has no explicit JSON parser/schema validator.
-8. Test an `urgent` classification and separately a `normal` or `low` classification; inspect which notification runs, whether exactly one row is added, and what webhook response is returned.
-9. Only after successful negative/failure tests should you consider activating the workflow. No live execution results are claimed here.
+These are prompt instructions, not an enforced schema in the exported workflow. The downstream priority check assumes valid JSON at the configured response path. A changed provider response shape, malformed JSON, missing field, or unexpected priority can cause a runtime error or an unintended route.
+
+Do not treat an AI classification as a verified fact or as authorization to perform a consequential action. For real customer traffic, uncertain or malformed classifications should fail closed into a manual-review path.
+
+## Google Sheets record
+
+Create a spreadsheet tab named exactly Tickets and configure the headers expected by the existing insert mapping:
+
+| Column | Value |
+|---|---|
+| ticket_id | Incoming ticket identifier |
+| customer_name | Incoming customer name |
+| customer_email | Incoming customer email |
+| message | Incoming support message |
+| category | Parsed AI category |
+| priority | Parsed AI priority |
+| status | Literal Open |
+| created_at | n8n expression $now.toISO() |
+
+The sheet is a simple append destination in this reference workflow. The export does not establish a unique constraint or duplicate-ticket protection.
+
+## Credentials and setup
+
+### Requirements
+
+- A compatible n8n instance.
+- OpenAI credentials and access to the configured model.
+- Slack credentials and access to the intended alert channel.
+- SMTP credentials and an authorized sender address.
+- Google Sheets credentials and a spreadsheet with a Tickets tab.
+- A private test environment with synthetic ticket data.
+
+### Import and configure
+
+1. Import workflow.json into n8n.
+2. Confirm that the seven expected nodes and both priority branches are present.
+3. Attach the OpenAI credential and inspect the actual model output structure.
+4. Configure Slack and confirm that #urgent-support is the intended destination.
+5. Configure SMTP and replace the placeholder sender address with an authorized address.
+6. Replace YOUR_GOOGLE_SHEET_ID, configure Google Sheets access, and verify the eight-column mapping.
+7. Inspect the Webhook output and resolve any top-level-versus-body field mismatch.
+8. Test the AI parser with valid, malformed, missing, and unexpected output values.
+9. Exercise both routing branches and verify the Sheets insert and webhook response.
+10. Complete negative and failure-path tests before considering activation.
+
+**SLA wording:** The current non-urgent email promises a response within 24 hours. Change this wording unless the support team can consistently meet that commitment; the workflow contains no SLA timer or enforcement.
+
+## Verification plan
+
+The following are manual acceptance tests, not evidence of tests already performed.
+
+| Scenario | Expected check |
+|---|---|
+| Synthetic urgent ticket | Slack branch runs; email branch does not. |
+| Synthetic normal ticket | Email branch runs; Slack branch does not. |
+| Synthetic low-priority ticket | Email branch runs; Slack branch does not. |
+| Valid classification | Category and priority map to the expected sheet columns. |
+| Missing or malformed AI JSON | Must not silently become a safe classification; current export has no dedicated fallback. |
+| Unexpected priority value | Confirm behavior explicitly; current routing only tests equality with urgent. |
+| Webhook body nesting | Confirm every downstream expression resolves the intended input field. |
+| Sheets permission/API failure | Confirm the workflow does not return a misleading success response. |
+| Slack or SMTP failure | Inspect execution failure and ensure the ticket can still be recovered. |
+| Duplicate ticket_id | Confirm current append behavior and define a deduplication policy before live use. |
+| Long or hostile message | Check request limits and ensure message content cannot override workflow instructions. |
 
 ### Manual acceptance checklist
 
-- [ ] The webhook receives a synthetic ticket and the input fields resolve correctly.
-- [ ] AI output contains valid JSON with one of the expected categories and priorities.
-- [ ] An `urgent` item reaches Slack and **does not** traverse the email node.
-- [ ] A non-urgent item reaches the email node and **does not** traverse Slack.
-- [ ] Both branches attempt to insert one row with the expected eight columns.
-- [ ] The webhook response contains the correct ticket ID, category, and priority.
-- [ ] A malformed AI response is handled safely (the current export has **no** dedicated fallback).
-- [ ] Invalid sender, Slack permission failure, Google Sheets failure, and duplicate `ticket_id` are evaluated before any real deployment.
+- [ ] Webhook receives a synthetic request and all four input fields resolve correctly.
+- [ ] OpenAI output is present at the exact path consumed by the parser.
+- [ ] Urgent priority reaches Slack only.
+- [ ] Normal and low priorities reach the email node only.
+- [ ] Both branches attempt one Google Sheets insert with the expected columns.
+- [ ] Webhook response contains the intended ticket ID, category, and priority.
+- [ ] Malformed model output and provider failures are tested.
+- [ ] Duplicate tickets and downstream service failures are evaluated.
+- [ ] No real customer data or public endpoint is used during initial validation.
 
-These are testing instructions, not evidence of successful automated or live tests.
+## Known limitations and risk assessment
 
-## Known limitations and operational risks
+1. **No webhook authentication or abuse controls.** The exported Webhook node does not configure authentication, rate limiting, request-size limits, or spam protection.
+2. **Input mapping may be version-dependent.** Expressions use top-level Webhook fields, while n8n may expose request data under body.
+3. **Fragile model parsing.** The parser assumes a particular output shape and valid JSON.
+4. **No enforced classification schema.** Prompt text does not constrain the model to the listed categories and priorities.
+5. **No safe fallback or human-review route.** Malformed, uncertain, or provider-failed classifications do not have a dedicated controlled path.
+6. **Asymmetric customer communication.** Urgent tickets alert Slack but do not traverse the email node.
+7. **Unenforced 24-hour promise.** The email wording is not backed by SLA tracking.
+8. **No idempotency or deduplication.** Replayed requests may create repeated rows and notifications.
+9. **Limited failure recovery.** The export has no dedicated retry, dead-letter, or error workflow.
+10. **Sensitive-data exposure.** Ticket content and email addresses pass through OpenAI, Slack, SMTP, and Google Sheets. Each service needs appropriate access, retention, and data-processing review.
+11. **Webhook response depends on downstream execution.** A Sheets failure may prevent the intended response from being returned.
 
-1. **Webhook input mismatch risk:** Expressions use top-level `Webhook` fields even though incoming POST data may appear under `body`. Confirm the actual n8n output.
-2. **Fragile AI parsing:** `JSON.parse(...message.content)` assumes a particular response format and valid JSON. A different OpenAI output shape or malformed response may break routing and database expressions.
-3. **No validated priority contract:** Prompting for `urgent/normal/low` is not equivalent to schema validation; unexpected values follow the non-urgent branch unless an expression fails.
-4. **Different customer communications:** Urgent tickets send Slack alerts but no customer email in the current topology. Normal and low tickets send an email, but no Slack alert.
-5. **Unverified service promise:** The non-urgent email states that support will respond within 24 hours. The workflow contains no SLA tracking or enforcement.
-6. **No explicit authentication or abuse controls:** The exported Webhook node does not configure authentication, rate limits, spam filtering, or input validation. Protect the endpoint before any public exposure.
-7. **No deduplication or explicit error route:** The workflow inserts records without a duplicate-ID check or dedicated recovery path. A failed downstream step can prevent the intended webhook success response.
-8. **Potential data exposure:** Ticket contents and customer email addresses move across OpenAI, Slack, email, and Sheets. Secure credentials, permissions, logs, and retention.
-9. **Potential response-format fragility:** The Respond to Webhook node builds a JSON response string using expressions; test escaping, unexpected values, and HTTP failure behavior rather than assuming a valid success response in every case.
+## Security and privacy guidance
 
-## Suggested production-oriented next steps
+- Use synthetic data until the complete data flow and provider policies have been reviewed.
+- Keep API keys, OAuth tokens, SMTP passwords, and webhook secrets out of Git.
+- Restrict webhook access with authentication, TLS, rate limits, and request-size limits before public exposure.
+- Apply least-privilege permissions to Slack and Google Sheets.
+- Minimize personal data sent to the model and downstream notification services.
+- Configure execution-log retention and access controls in n8n.
+- Treat ticket messages as untrusted input; do not allow message text to change system or routing instructions.
+- Review applicable privacy, retention, and vendor requirements before processing real customer tickets.
 
-Normalize and validate request fields; authenticate and rate-limit the webhook; configure schema-constrained AI output with safe parse/error handling; add deterministic fallback/human review for uncertain classifications; validate unique ticket IDs and implement idempotency; add explicit error responses and retry/alert paths; verify SLA language; and establish privacy, retention, and audit controls.
+## Recommended evolution path
 
-## Files
+A sensible hardening sequence is:
 
-- [`workflow.json`](workflow.json) — existing n8n workflow definition (**not modified** by this documentation update).
-- [`screenshots/workflow-diagram.png`](screenshots/workflow-diagram.png) — existing workflow illustration.
+1. Normalize and validate the webhook payload at intake.
+2. Add authentication, rate limiting, and request-size limits.
+3. Enforce a strict output schema and handle parse/provider errors explicitly.
+4. Route low-confidence, malformed, and sensitive tickets to human review.
+5. Add stable ticket IDs, idempotency, and duplicate detection.
+6. Add retry policies, explicit error responses, and operational alerts.
+7. Replace the append-only sheet pattern with a durable ticket store when concurrency and scale require it.
+8. Track notification delivery and response-time objectives rather than relying on email wording.
+9. Add audit events, monitoring, retention controls, and a labeled evaluation set for classification quality.
 
----
+## Repository files
 
-**Documentation boundary:** This README describes what the exported JSON configures, points out assumptions and risks, and provides reproducible *manual* checks. It does not assert that the workflow was deployed, executed, or accepted in production.
+- [workflow.json](workflow.json) — existing n8n workflow definition; not modified by this documentation update.
+- [screenshots/workflow-diagram.png](screenshots/workflow-diagram.png) — workflow illustration.
+
+## Design summary
+
+This project demonstrates a foundational AI-assisted routing pattern: classify an incoming support request, branch on priority, notify the appropriate destination, record the ticket, and respond to the caller.
+
+Its value is as a transparent learning example. Before production use, the highest-priority improvements are **validated inputs, schema-safe classification, fail-closed human review, idempotency, and explicit error handling**.
+
+## License
+
+This project is proprietary and intended for internal use or authorized clients. © 2026.
