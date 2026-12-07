@@ -668,6 +668,129 @@ A concise explanation of the architecture:
 
 The strongest follow-up discussion is around the remaining production gaps: lineage, checkpointing, retry policy, DLQ replay, metrics accuracy, concurrency, and recovery testing.
 
+
+---
+
+## Export-Level Workflow Audit
+
+This section records what is present in the committed n8n JSON exports, not what a future implementation should ideally do.
+
+| Export element | Observed behavior | Operational consequence |
+|---|---|---|
+| Nightly Schedule | Cron expression `0 1 * * *` | Runs at 01:00 according to the n8n instance timezone; confirm the instance timezone before relying on business-day boundaries |
+| Extract API | HTTP GET from `$env.SOURCE_API_URL`, 15-second timeout | The URL is configurable, but authentication, pagination, response flattening, and source checkpointing are not established in this export |
+| Extract Postgres | Reads `ops.customers` | The exported query does not stamp a source field, so normalization falls back to `unknown` |
+| Extract CSV (S3) | Code node returns three fixture records | Despite the node label, this is not an S3 integration or CSV parser |
+| Normalize & Validate | Maps aliases and checks ID, name, and a basic email pattern | This is lightweight structural validation, not a versioned data contract |
+| Upsert to Warehouse | Parameterized values and `ON CONFLICT (id) DO UPDATE` | Protects the customer table from duplicate canonical IDs; it does not make the entire run exactly-once |
+| Send to DLQ | Inserts raw JSON and error reason | Replay can create duplicate DLQ rows; no deduplication key is present |
+| Final Report | Counts the items arriving from result merge | The database nodes can replace the original item payload, so these counts cannot be assumed to represent source/loaded/rejected totals correctly |
+| Error Handler | Error Trigger → Format Error → Slack → Log Error | A Slack notification is attempted; durable incident storage and independent alert-failure handling are not included |
+
+### Important graph wiring detail
+
+In the current `main-etl-pipeline.json`, the API and operational PostgreSQL nodes set `onError: continueErrorOutput`, but their error outputs are not connected to dedicated recovery branches. The warehouse upsert also uses `continueErrorOutput` without a connected error-output recovery path.
+
+Consequently, do not interpret those settings as proof of a complete retry-and-recovery strategy. Before a production-like run, explicitly choose and wire the behavior for each technical error: retry with a bounded policy, mark that source as degraded, route to a technical-failure branch, or fail the execution so the configured Error Trigger can run. Verify the behavior against the exact n8n version in use.
+
+---
+
+## Operator Runbook
+
+Use this sequence for a controlled local or staging exercise.
+
+### Before each run
+
+1. Confirm the n8n instance timezone and the intended 01:00 schedule.
+2. Confirm the API endpoint is a test endpoint and its response shape matches the workflow's expected item structure.
+3. Confirm both PostgreSQL credentials point to the intended source and warehouse databases.
+4. Confirm the imported error workflow ID replaced `YOUR_ERROR_WORKFLOW_ID`.
+5. Confirm the imported PostgreSQL credential references replaced `YOUR_PG_CRED_ID`.
+6. Confirm the Slack webhook is a test channel and is stored as a secret.
+7. Record the n8n execution ID and the test batch identifier in the run notes.
+
+### After each run
+
+1. Inspect the execution graph, including node errors and any unconnected error outputs.
+2. Query the warehouse and DLQ independently; do not rely on the current Final Report counts as the source of truth.
+3. Compare the number of source records with the number of valid upserts and rejected records.
+4. Re-run a known valid canonical ID and verify the warehouse row is updated rather than duplicated.
+5. Re-run an invalid fixture and inspect whether the DLQ creates a duplicate row.
+6. Confirm technical failures are visible in n8n and that the configured Error Trigger actually fires.
+7. Record discrepancies and do not mark a scenario as passed solely because the webhook or schedule triggered.
+
+### Useful verification queries
+
+```sql
+-- Current warehouse contents
+SELECT id, name, email, source, updated_at
+FROM warehouse.customers
+ORDER BY id;
+
+-- Recent rejected records
+SELECT id, error_reason, created_at, raw_record
+FROM warehouse.dead_letter_queue
+ORDER BY id DESC
+LIMIT 100;
+
+-- Rejection volume by reason
+SELECT error_reason, COUNT(*) AS records
+FROM warehouse.dead_letter_queue
+GROUP BY error_reason
+ORDER BY records DESC;
+```
+
+These queries inspect persisted outcomes; they do not prove source completeness or identify records silently omitted before normalization. For that, add per-source extraction counts and a durable batch ledger.
+
+---
+
+## Suggested Batch-Level Contract
+
+The current workflow has a record-level canonical schema, but no durable batch ledger. A production-oriented next iteration should assign a `batch_id` at the start and carry it through every source, validation result, warehouse write, DLQ row, and final report.
+
+A useful report contract would be:
+
+```json
+{
+  "batchId": "batch-2026-12-07T01:00:00Z-001",
+  "status": "COMPLETED_WITH_REJECTIONS",
+  "startedAt": "2026-12-07T01:00:00Z",
+  "finishedAt": "2026-12-07T01:00:08Z",
+  "sources": {
+    "api": { "extracted": 120, "failed": false },
+    "postgres": { "extracted": 80, "failed": false },
+    "csv": { "extracted": 3, "failed": false }
+  },
+  "totalExtracted": 203,
+  "validRecords": 198,
+  "warehouseUpserts": 198,
+  "rejectedRecords": 5,
+  "technicalFailures": 0
+}
+```
+
+This is a **proposed target contract**, not the output currently guaranteed by the exported workflow. Counts should be captured before database nodes alter item payloads and reconciled with persisted write receipts. A batch should not be marked complete if a source failed or a warehouse write outcome is unknown.
+
+---
+
+## Release Gate for a Production Pilot
+
+Do not connect this reference to business-critical data until each applicable item has evidence:
+
+- [ ] Replace the simulated CSV node with a real, authenticated file/object-store ingestion path.
+- [ ] Define API pagination, rate limits, response schema, and incremental extraction/checkpoint behavior.
+- [ ] Stamp source name, source record ID, extraction timestamp, and schema version on every record.
+- [ ] Add a durable batch ledger and per-source extraction counters.
+- [ ] Connect every technical error output to an explicit retry, degraded-source, or failure route.
+- [ ] Preserve original validation metadata and collect confirmed warehouse/DLQ write receipts.
+- [ ] Add DLQ deduplication, ownership, retention, and safe replay tooling.
+- [ ] Add overlap protection and a documented concurrency policy for scheduled runs.
+- [ ] Verify least-privilege database roles and secret rotation.
+- [ ] Add executable integration tests for partial failures, retries, replay, and alert-sink failure.
+- [ ] Run recovery drills and retain evidence of the results.
+- [ ] Load-test with representative volumes and publish measured throughput/latency only after execution.
+
+
 ---
 
 ## License
