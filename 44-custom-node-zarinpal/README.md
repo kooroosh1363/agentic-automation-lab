@@ -1,667 +1,493 @@
-# 44 — n8n Custom Node for Zarinpal Payment Orchestration
+# n8n Custom Node: Zarinpal Payment Gateway
 
-![Level](https://img.shields.io/badge/Level-Advanced-6F42C1)
-![Status](https://img.shields.io/badge/Status-Reference%20Implementation-0A7EA4)
-![Language](https://img.shields.io/badge/TypeScript-Strict-3178C6)
+![Project](https://img.shields.io/badge/Project-44%20of%2050-6F42C1)
 ![Platform](https://img.shields.io/badge/Platform-n8n-EA4B71)
+![Language](https://img.shields.io/badge/Language-TypeScript-3178C6)
 ![Domain](https://img.shields.io/badge/Domain-Payments-critical)
+![Status](https://img.shields.io/badge/Status-Reference%20Implementation-orange)
 
-A TypeScript-based n8n community-node reference for integrating Zarinpal-style payment request, verification, and unverified-payment operations into automation workflows.
+A TypeScript-based n8n custom node demonstrating payment-request creation, payment verification, and retrieval of unverified Zarinpal transactions through the Zarinpal IPG v4-style API.
 
-> **Scope:** this project demonstrates custom-node architecture, credentials, request construction, response mapping, and payment-flow orchestration. It should **not be treated as production-ready payment infrastructure in its current form**. The implementation contains several correctness and packaging issues that need to be resolved before real-money use.
+**Project 44** in the Agentic Automation Lab series.
 
-## Why This Project Matters
+> **Important — not production-ready:** This is a reference implementation, not a complete payment-processing system. The source currently has important gaps around response validation, amount-unit certainty, duplicate verification, transaction idempotency, and error handling. Do not connect it to a live checkout or use it to grant goods/services until the provider contract and the production-readiness items in this document have been independently validated and implemented.
 
-Payment automation is fundamentally different from a normal API integration.
+## Contents
 
-A reliable payment node must handle:
+- [Overview](#overview)
+- [Features](#features)
+- [Architecture](#architecture)
+- [Repository structure](#repository-structure)
+- [Requirements](#requirements)
+- [Build](#build)
+- [Install in n8n](#install-in-n8n)
+- [Configure credentials](#configure-credentials)
+- [Operations](#operations)
+- [Input and output contracts](#input-and-output-contracts)
+- [Payment lifecycle and safe orchestration](#payment-lifecycle-and-safe-orchestration)
+- [Error handling and known implementation behavior](#error-handling-and-known-implementation-behavior)
+- [Security checklist](#security-checklist)
+- [Verification plan](#verification-plan)
+- [Known limitations](#known-limitations)
+- [Production-readiness roadmap](#production-readiness-roadmap)
+- [Troubleshooting](#troubleshooting)
+- [License and contribution notes](#license-and-contribution-notes)
 
-- exact amount semantics,
-- callback authenticity,
-- duplicate verification,
-- retry safety,
-- idempotency,
-- provider response variations,
-- auditable transaction state,
-- environment separation,
-- secure credential handling.
+## Overview
 
-This project demonstrates the shape of a custom n8n payment node while keeping those trust boundaries explicit.
+The **Zarinpal** node exposes three operations:
 
-## Repository Layout
+| Operation | Purpose | API endpoint in source |
+|---|---|---|
+| Create Payment | Request a payment and return an authority | `POST /request.json` |
+| Verify Payment | Verify an authority against an amount | `POST /verify.json` |
+| Get Unverified Payments | Retrieve payments awaiting verification | `POST /unverified.json` |
+
+The Merchant ID and environment are stored in an n8n credential named **Zarinpal API**. The node selects a production or sandbox API base URL based on that credential.
+
+The implementation processes each incoming n8n item in sequence and returns one output item for each successful operation/input item. When **Continue On Fail** is enabled in n8n, caught errors are returned as an `{ "error": "..." }` item.
+
+## Features
+
+- Three payment-related operations in one custom node.
+- Production and sandbox environment selection through credentials.
+- Merchant ID kept out of ordinary node parameters.
+- Configurable callback URL and description for payment creation.
+- Optional StartPay URL fields in create-payment output.
+- A local mapping for selected Zarinpal error codes.
+- Compatibility with standard n8n item-based execution patterns.
+
+These are source-level capabilities, not a claim that the integration has passed live-provider certification or production testing.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    A[n8n input items] --> B[Zarinpal node]
+    B --> C[Read credential]
+    C --> D{Environment}
+    D -->|Production| E[Production API base]
+    D -->|Sandbox| F[Sandbox API base]
+    E --> G{Operation}
+    F --> G
+    G -->|Create Payment| H[POST request.json]
+    G -->|Verify Payment| I[POST verify.json]
+    G -->|Get Unverified| J[POST unverified.json]
+    H --> K[Map authority and fee fields]
+    I --> L[Map verification and reference fields]
+    J --> M[Map unverified payment list]
+    K --> N[n8n output items]
+    L --> N
+    M --> N
+    H -. caught error .-> O{Continue On Fail?}
+    I -. caught error .-> O
+    J -. caught error .-> O
+    O -->|Yes| P[Output error item]
+    O -->|No| Q[Fail execution]
+```
+
+### API base URLs currently defined in source
+
+| Environment | Base URL |
+|---|---|
+| Production | `https://api.zarinpal.com/pg/v4/payment` |
+| Sandbox | `https://sandbox.zarinpal.com/pg/v4/payment` |
+
+The node appends the operation-specific endpoint to this base URL. Confirm current endpoint, authentication, request, response, and sandbox behavior against the official Zarinpal documentation before deployment: [Zarinpal Developer Documentation](https://docs.zarinpal.com/).
+
+## Repository structure
 
 ```text
 44-custom-node-zarinpal/
-├── .env.example
-├── .gitignore
-├── README.md
 ├── credentials/
 │   └── ZarinpalApi.credentials.ts
 ├── nodes/
 │   └── Zarinpal/
 │       ├── Zarinpal.node.ts
 │       └── zarinpal.svg
-├── package-lock.json
+├── .env.example
+├── .gitignore
 ├── package.json
-└── tsconfig.json
+├── package-lock.json
+├── tsconfig.json
+└── README.md
 ```
 
-## Current Operations
+The package metadata registers the compiled node and credential entry points under `dist/`. The build script compiles TypeScript and copies the SVG asset into the compiled node directory.
 
-The node exposes three operations:
+## Requirements
 
-| Operation | Current implementation |
-|---|---|
-| Create Payment | POSTs merchant, amount, callback URL, and description |
-| Verify Payment | POSTs merchant, authority, and amount |
-| Get Unverified Payments | requests transactions awaiting verification |
+- Node.js and npm compatible with the package's TypeScript and n8n dependencies.
+- A self-hosted n8n instance that supports the custom-node interfaces used here.
+- A Zarinpal Merchant ID appropriate to the selected environment.
+- Outbound HTTPS access from the n8n runtime to the Zarinpal API.
+- A callback endpoint reachable by the payment provider and by the system that handles the callback.
+- A durable application datastore for orders, payment attempts, and verification state. The node itself does not provide this datastore.
 
-The node supports two credential environments:
-
-```text
-production
-sandbox
-```
-
-and switches the API base URL accordingly.
-
-## Node Architecture
-
-```text
-n8n input item
-     │
-     ▼
-Read operation + credential
-     │
-     ▼
-Choose production / sandbox base URL
-     │
-     ├──────── Create Payment
-     │              ↓
-     │        payment request
-     │              ↓
-     │        authority / fee
-     │
-     ├──────── Verify Payment
-     │              ↓
-     │        verification request
-     │              ↓
-     │        refId / card metadata
-     │
-     └──────── Get Unverified
-                    ↓
-              payment list
-
-Any thrown error
-     ↓
-continueOnFail?
-  yes → { error: message }
-  no  → fail execution
-```
-
-## Credential Model
-
-The custom credential type stores:
-
-- `merchantId`
-- `environment`
-
-The node reads the credential through:
-
-```ts
-const credentials = await this.getCredentials('zarinpalApi');
-```
-
-and never requires the Merchant ID as a visible node parameter.
-
-That is the correct architectural direction for reusable n8n integrations: secrets/configuration belong in credentials rather than workflow JSON.
+The package currently declares `n8n-workflow` and `n8n-core` using wildcard dependency versions. Pin and test a supported n8n compatibility range before distributing the package.
 
 ## Build
 
-Install dependencies:
+Run from the project directory:
 
 ```bash
-npm install
-```
-
-Compile TypeScript:
-
-```bash
+cd 44-custom-node-zarinpal
+npm ci
 npm run build
 ```
 
-The build script runs TypeScript compilation and then copies the SVG asset into `dist`.
+The build script runs the TypeScript compiler and then copies `nodes/Zarinpal/zarinpal.svg` into `dist/nodes/Zarinpal/`.
 
-Development watch mode:
+For development-time compilation:
 
 ```bash
 npm run dev
 ```
 
-### TypeScript configuration
+The watch command recompiles TypeScript when files change. It does not restart n8n or automatically reload an installed custom node.
 
-The project currently enables:
+### Package scripts
+
+| Script | Current behavior |
+|---|---|
+| `build` | Runs `tsc` and copies the SVG asset |
+| `dev` | Runs TypeScript in watch mode |
+
+There is currently no dedicated `test`, `lint`, or standalone `typecheck` script in `package.json`.
+
+## Install in n8n
+
+Build the package before loading it. Use the installation method supported by your n8n version and deployment.
+
+### Custom extensions directory
+
+Set `N8N_CUSTOM_EXTENSIONS` to the absolute path of this project directory in the environment that starts n8n, then restart n8n.
+
+**PowerShell**
+```powershell
+$env:N8N_CUSTOM_EXTENSIONS = "C:\path\to\agentic-automation-lab\44-custom-node-zarinpal"
+npm run build
+# Start or restart n8n from this PowerShell session.
+```
+
+**Linux/macOS**
+```bash
+export N8N_CUSTOM_EXTENSIONS="/absolute/path/to/44-custom-node-zarinpal"
+npm run build
+# Start or restart n8n from this shell.
+```
+
+For Docker deployments, the package must exist or be mounted inside the n8n container. A path that exists only on the host is not sufficient.
+
+After restart, confirm that both the **Zarinpal** node and **Zarinpal API** credential type appear in the n8n editor. Review startup logs if either is missing.
+
+## Configure credentials
+
+1. In n8n, open **Credentials** and create **Zarinpal API**.
+2. Enter the Merchant ID issued for the intended environment.
+3. Choose **Production** or **Sandbox (Zarin-Gate)**.
+4. Save the credential.
+5. Add the **Zarinpal** node and select this credential.
+
+The credential definition contains:
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| Merchant ID | String | Empty | Expected to be a Zarinpal Merchant ID |
+| Environment | Options | Production | Production or Sandbox |
+
+The current credential source defines Merchant ID as a regular string field, not a password-masked field. Treat it as sensitive configuration: restrict credential access and never commit it to source control.
+
+Use separate credentials for sandbox and production. Do not switch a live workflow to production until the full payment lifecycle has been tested safely.
+
+## Operations
+
+### 1. Create Payment
+
+Creates a payment request.
+
+**Parameters**
+
+| Parameter | Type | Required | Current default |
+|---|---|---:|---|
+| Amount (Toman) | Number | Yes | 1000 |
+| Callback URL | String | Yes | Empty |
+| Description | String | No | Empty |
+| Return Start Pay URL | Boolean | No | true |
+
+The source sends a POST request to `/request.json` with:
 
 ```json
 {
-  "strict": true,
-  "declaration": true,
-  "sourceMap": true,
-  "target": "es2019"
+  "merchant_id": "configured-merchant-id",
+  "amount": 1000,
+  "callback_url": "https://example.com/payment/callback",
+  "description": "Order payment"
 }
 ```
 
-This is a good baseline for custom-node development.
+The example values are illustrative only. Do not use a real Merchant ID in documentation or workflow exports.
 
-## Critical Correctness Issue: `response.errors` Check
+**Current output mapping**
 
-The implementation currently uses logic equivalent to:
-
-```ts
-if (response.errors) {
-  throw new NodeOperationError(...);
+```json
+{
+  "authority": "AUTHORITY_FROM_PROVIDER",
+  "code": 100,
+  "fee": 0,
+  "expiryTime": 0,
+  "startPayUrl": "https://www.zarinpal.com/pg/StartPay/AUTHORITY_FROM_PROVIDER",
+  "sandboxStartPayUrl": "https://sandbox.zarinpal.com/pg/StartPay/AUTHORITY_FROM_PROVIDER/ZarinGate"
 }
 ```
 
-In JavaScript, an empty array is truthy:
+The two URL fields are included when **Return Start Pay URL** is enabled. The current implementation returns both URL variants regardless of the selected credential environment. This is a known risk; do not blindly pass either field to customers without selecting and validating the correct environment in downstream logic.
+
+### 2. Verify Payment
+
+Verifies a payment authority.
+
+**Parameters**
+
+| Parameter | Type | Required | Notes |
+|---|---|---:|---|
+| Authority | String | Yes | Authority returned by Create Payment |
+| Amount (Toman) | Number | Yes | Must match the original request amount |
+
+The source sends a POST request to `/verify.json` with:
+
+```json
+{
+  "merchant_id": "configured-merchant-id",
+  "authority": "AUTHORITY_FROM_PROVIDER",
+  "amount": 1000
+}
+```
+
+**Current output mapping**
+
+```json
+{
+  "verified": true,
+  "refId": 123456,
+  "code": 100,
+  "cardPan": "MASKED_CARD_VALUE",
+  "cardHash": "PROVIDER_CARD_HASH",
+  "fee": 0
+}
+```
+
+The `verified` field is currently calculated only as `response.data.code === 100`. The node does not implement a separate idempotency store or a durable duplicate-callback state machine.
+
+### 3. Get Unverified Payments
+
+Requests the provider's unverified-payment list through `POST /unverified.json`.
+
+The current source maps the response data to a single output item:
+
+```json
+{
+  "count": 1,
+  "payments": [
+    {
+      "authority": "AUTHORITY_FROM_PROVIDER",
+      "amount": 1000,
+      "date": "PROVIDER_DATE_VALUE"
+    }
+  ]
+}
+```
+
+The implementation expects `response.data` to be an array. Validate the actual response shape against the current provider contract before relying on this operation.
+
+## Input and output contracts
+
+The node uses n8n's incoming items as the iteration unit. Operation parameters are read for each input item, and the selected operation is executed for that item.
+
+Practical implications:
+
+- Multiple input items can create multiple payment requests if the node is configured for Create Payment.
+- Avoid accidentally connecting a multi-item stream to Create Payment; use a deliberate one-order/one-request design.
+- Keep the original internal order ID and payment attempt ID in the surrounding workflow or durable datastore.
+- The current output mapping does not automatically copy all incoming fields into each output item.
+- The current implementation does not explicitly set `pairedItem` metadata on returned items. Validate downstream item linking if later nodes use expressions that reference earlier nodes.
+
+## Payment lifecycle and safe orchestration
+
+A browser redirect or callback query is **not proof of successful payment**. Treat the callback as a signal to initiate server-side verification.
+
+A safer high-level design is:
+
+```mermaid
+sequenceDiagram
+    participant Shop as Checkout / Shop
+    participant DB as Order Database
+    participant N8N as n8n Workflow
+    participant ZP as Zarinpal
+    Shop->>DB: Create order and payment attempt (PENDING)
+    Shop->>N8N: Request payment creation
+    N8N->>ZP: Create Payment
+    ZP-->>N8N: Authority
+    N8N->>DB: Persist authority against order/attempt
+    Shop->>ZP: Customer completes checkout
+    ZP-->>Shop: Redirect to callback
+    Shop->>N8N: Callback authority + local order reference
+    N8N->>DB: Load pending attempt and expected amount
+    N8N->>ZP: Verify authority + exact stored amount
+    ZP-->>N8N: Verification result
+    N8N->>DB: Atomically record verified state and reference
+    DB-->>Shop: Fulfil only once after durable PAID transition
+```
+
+Recommended controls around this node:
+
+1. Create an immutable internal order/payment-attempt ID before requesting payment.
+2. Persist the authority, amount, currency unit, environment, and order association.
+3. On callback, load the expected amount from trusted storage; do not trust an amount supplied by the browser.
+4. Verify server-to-server using the original authority and exact amount.
+5. Make the transition to paid atomic and idempotent in the order datastore.
+6. Fulfil the order only after the durable paid transition succeeds.
+7. Handle already-verified or duplicate callbacks as a distinct business state, not as a second fulfilment.
+8. Reconcile pending and unverified transactions with a scheduled process and an auditable operator workflow.
+
+The custom node alone does not implement these controls.
+
+## Error handling and known implementation behavior
+
+The source includes a local error-code dictionary for selected provider codes, including `-9`, `-10`, `-11`, `-12`, `-15`, `-16`, `-22`, `-30`, `-50`, and `-54`.
+
+Current request handling follows this general pattern:
+
+- If `response.errors` is truthy, the node throws a `NodeOperationError`.
+- If `continueOnFail()` is enabled, the caught error is returned as `{ "error": "message" }`.
+- Otherwise, the execution fails.
+
+### Important empty-array issue
+
+The current code checks `if (response.errors)`. In JavaScript, an empty array is truthy:
 
 ```js
 Boolean([]) === true
 ```
 
-Many APIs represent “no errors” as:
-
-```json
-{
-  "errors": []
-}
-```
-
-If the provider returns that shape, the current node can incorrectly treat a successful response as an error.
-
-A safer check should validate whether an actual error exists, for example by checking:
-
-- array length,
-- an error code,
-- or the documented error-object shape.
-
-This should be fixed before evaluating the rest of the payment flow.
-
-## Amount Unit Contract Is Ambiguous
-
-The UI labels the field:
-
-```text
-Amount (Toman)
-```
-
-but the implementation sends the numeric value directly:
-
-```ts
-body: {
-  merchant_id: merchantId,
-  amount,
-  ...
-}
-```
-
-There is no conversion inside the node.
-
-Therefore the real contract is currently:
-
-```text
-whatever number the user enters
-→ sent unchanged to the provider
-```
-
-Before real-money use, the expected upstream currency unit must be verified against the current provider contract and encoded explicitly.
-
-A payment node should never rely on an ambiguous UI label for money units.
-
-A stronger design would expose a deterministic contract such as:
-
-```text
-input unit = canonical provider unit
-```
-
-or explicitly convert:
-
-```text
-application unit
-→ provider unit
-```
-
-with automated tests.
-
-## StartPay URL Behavior
-
-When `returnStartPayUrl` is enabled, the current node returns both:
-
-```text
-startPayUrl
-sandboxStartPayUrl
-```
-
-regardless of the selected credential environment.
-
-That means a sandbox credential can still receive a production-looking URL field, and a production credential also receives a sandbox URL field.
-
-A cleaner contract would expose one environment-aware field:
-
-```json
-{
-  "paymentUrl": "..."
-}
-```
-
-derived from the active environment.
-
-This reduces the chance that a downstream workflow redirects a customer to the wrong payment environment.
-
-## Verification Semantics Need Explicit Idempotency
-
-The current verification result is calculated with:
-
-```ts
-verified: response.data.code === 100
-```
-
-Only one response code is treated as verified.
-
-Payment callbacks can be retried by:
-
-- a customer refreshing the callback page,
-- application retry logic,
-- reverse proxies,
-- queue re-delivery,
-- manual support operations.
-
-The node should explicitly define how duplicate verification is represented and how downstream workflows should behave.
-
-A production payment flow should distinguish:
-
-```text
-first successful verification
-already verified / duplicate callback
-failed payment
-invalid authority
-amount mismatch
-provider/network uncertainty
-```
-
-and avoid granting the same order twice.
-
-## Payment Success Must Not Depend Only on Browser Redirect
-
-A safe checkout flow should not interpret a user returning to the callback URL as proof of payment.
-
-Recommended orchestration:
-
-```text
-Create Payment
-   ↓
-persist order_id + amount + authority + status=PENDING
-   ↓
-redirect customer to payment page
-   ↓
-provider callback
-   ↓
-lookup original transaction
-   ↓
-verify authority + exact amount server-side
-   ↓
-atomic state transition
-PENDING → PAID
-   ↓
-grant product/service once
-```
-
-The payment node is only one component of that state machine.
-
-## Response-Schema Assumptions
-
-The code accesses properties such as:
-
-```text
-response.data.authority
-response.data.code
-response.data.ref_id
-response.data.card_pan
-response.data.card_hash
-response.data.fee
-```
-
-and for unverified payments assumes:
-
-```ts
-(response.data || []).map(...)
-```
-
-These are hard assumptions about the provider response shape.
-
-There is no runtime schema validation before accessing them.
-
-A production node should validate the response contract and raise a clear integration error when:
-
-- `data` is missing,
-- an expected array is nested differently,
-- a numeric field changes type,
-- a provider returns an HTTP error body with a different schema.
-
-## HTTP Failure Handling
-
-The node wraps provider requests in `try/catch` and supports n8n's `continueOnFail()`.
-
-That is useful, but the current fallback output is only:
-
-```json
-{
-  "error": "message"
-}
-```
-
-This drops useful transaction context such as:
-
-- input item index,
-- operation,
-- authority,
-- amount,
-- provider code,
-- retriable vs. non-retriable classification.
-
-A stronger failure object would preserve safe context:
-
-```json
-{
-  "success": false,
-  "operation": "verifyPayment",
-  "providerCode": -30,
-  "retriable": false,
-  "message": "Amount mismatch"
-}
-```
-
-without leaking sensitive data.
-
-## Error-Code Mapping
-
-The project includes a local error-code dictionary, which is useful for readable workflow output.
-
-However, provider error contracts can evolve.
-
-Treat the dictionary as:
-
-```text
-application-owned compatibility mapping
-```
-
-and maintain it with tests and provider-version review.
-
-Unknown codes should preserve:
-
-- raw code,
-- provider message if available,
-- operation,
-- HTTP status.
-
-They should not collapse into an opaque “Unknown error” if more evidence is available.
-
-## Security Notes
-
-Payment nodes should be treated as high-sensitivity integrations.
-
-Recommended controls:
-
-- store the Merchant ID only in n8n credentials,
-- never log full payment/card data unnecessarily,
-- validate callback input,
-- use HTTPS callback URLs,
-- separate sandbox and production credentials,
-- restrict who can edit production payment workflows,
-- retain auditable order/payment state outside transient execution output,
-- avoid exposing provider response bodies containing sensitive metadata,
-- use least-privilege infrastructure around n8n.
-
-The current credential type does not define an explicit password-style mask on the Merchant ID. Whether the Merchant ID is considered secret or merely sensitive operational configuration, access should still be controlled.
-
-## Missing Transaction Identity
-
-The current node does not expose a first-class:
-
-```text
-order_id
-transaction_id
-idempotency_key
-```
-
-parameter for request creation.
-
-A robust commerce workflow should associate every provider authority with an internal immutable order/payment identifier.
-
-That mapping belongs in durable application storage.
-
-Without it, reconciliation becomes harder when:
-
-- callbacks are delayed,
-- verification is retried,
-- support staff investigate a payment,
-- multiple attempts exist for one order.
-
-## Validation Gaps
-
-Current node parameters do not enforce all business constraints at runtime.
-
-Examples that should be validated explicitly:
-
-- amount is finite,
-- amount is positive,
-- amount follows provider minimum/maximum rules,
-- callback URL is valid HTTPS where required,
-- authority has expected shape,
-- Merchant ID has expected format,
-- description length fits provider constraints.
-
-UI descriptions are not substitutes for runtime validation.
-
-## Packaging Reality Check
-
-### Empty icon asset
-
-The repository currently contains:
-
-```text
-nodes/Zarinpal/zarinpal.svg
-```
-
-with a file size of **0 bytes**.
-
-The build script copies that empty file into `dist`.
-
-Therefore the README should not claim that the icon is fully configured until a valid SVG asset is added.
-
-### No automated test script
-
-`package.json` currently defines:
-
-```text
-build
-dev
-```
-
-but no:
-
-```text
-test
-lint
-typecheck-only
-```
-
-script.
-
-For a payment integration, this is a major gap.
-
-At minimum, tests should cover:
-
-- successful request,
-- successful verification,
-- duplicate verification,
-- provider error payload,
-- empty `errors` array,
-- HTTP timeout,
-- amount mismatch,
-- sandbox URL selection,
-- production URL selection,
-- malformed response,
-- `continueOnFail`.
-
-### Dependency reproducibility
-
-The package currently uses:
-
-```json
-"n8n-workflow": "*",
-"n8n-core": "*"
-```
-
-Wildcard dependencies can make builds change over time without a source-code change.
-
-A release-oriented community node should define a tested compatibility range and validate against supported n8n versions.
-
-## License Metadata Mismatch
-
-`package.json` currently declares:
-
-```json
-"license": "MIT"
-```
-
-while the previous README described the project as proprietary/internal.
-
-Those are materially different licensing statements.
-
-Before publishing or redistributing this package, choose one licensing model and make these files consistent:
-
-- `package.json`,
-- README,
-- LICENSE file,
-- repository-level policy.
-
-The README should not make a contradictory legal claim.
-
-## Environment Example Path
-
-The current `.env.example` contains:
-
-```text
-N8N_CUSTOM_EXTENSIONS=E:\P\git project\n8n-workflows-practice\44-custom-node-zarinpal
-```
-
-but this project lives in:
-
-```text
-agentic-automation-lab
-```
-
-That path is an old/local development example and should not be copied literally.
-
-Use an absolute path matching the actual local checkout.
-
-## Development Installation
-
-A generic development setup is:
-
-```bash
-npm install
-npm run build
-```
-
-Then point your self-hosted n8n environment at the built custom extension using the deployment method supported by your n8n installation.
-
-Avoid hard-coding one developer's machine path into production instructions.
-
-## Example Payment Workflow
-
-```text
-Webhook / checkout request
-       ↓
-Load internal order
-       ↓
-Validate payable amount
-       ↓
-Zarinpal: Create Payment
-       ↓
-Persist authority + order mapping
-       ↓
-Respond with payment URL
-
-Customer completes payment
-
-Callback webhook
-       ↓
-Validate callback inputs
-       ↓
-Load PENDING payment by authority/order
-       ↓
-Zarinpal: Verify Payment
-       ↓
-Atomic idempotent state transition
-       ↓
-PAID?
- ├─ yes → fulfill exactly once
- └─ no  → retain failure/review state
-```
-
-## Testing Matrix
-
-Before real-money use, test at least:
-
-| Scenario | Expected behavior |
+If the provider returns `errors: []` to mean no errors, this check may incorrectly treat a successful response as an error. The response contract should be checked and the implementation changed to validate the documented error shape (for example, a non-empty array or a documented error code).
+
+### Other response assumptions
+
+The node accesses fields such as `response.data.authority`, `response.data.code`, and `response.data.ref_id` without runtime schema validation. It also maps `(response.data || []).map(...)` for unverified payments. Malformed or changed provider responses may therefore produce unclear runtime failures.
+
+### Error mapping is not a substitute for provider validation
+
+The local dictionary is an application-maintained mapping. Keep unknown provider codes visible in diagnostics and review the official API documentation when the provider changes its response contract. Do not assume the dictionary is exhaustive or permanently current.
+
+## Security checklist
+
+- Store Merchant IDs in n8n credentials; never hard-code them in node parameters, code, or workflow notes.
+- Restrict who can view and edit production credentials and payment workflows.
+- Use HTTPS callback endpoints and validate callback inputs.
+- Do not treat callback parameters or browser redirects as trusted payment confirmation.
+- Avoid logging full provider payloads, card metadata, tokens, or unnecessary personal data.
+- Keep sandbox and production credentials and workflows separate.
+- Store order/payment state in a durable datastore with access controls and audit history.
+- Redact sensitive values from error messages and support exports.
+- Rotate credentials if exposed and review n8n execution-data retention settings.
+- Confirm that downstream fulfilment is idempotent.
+
+## Verification plan
+
+There is no dedicated automated test suite or test script in the current package. The following is a test plan, **not a record of tests already passed**.
+
+- [ ] `npm ci` completes from a clean checkout.
+- [ ] `npm run build` completes successfully.
+- [ ] The node and credential load in the intended n8n version.
+- [ ] Production and sandbox credentials select the expected API base URL.
+- [ ] Create Payment maps a valid success response correctly.
+- [ ] Create Payment handles an empty `errors` array correctly.
+- [ ] Create Payment handles provider errors and malformed/missing `data`.
+- [ ] Verify Payment handles success, already-verified, amount mismatch, and invalid authority responses.
+- [ ] Get Unverified handles empty, valid, and malformed response data.
+- [ ] Amount values are validated for finite, positive, provider-accepted values.
+- [ ] The exact amount unit is confirmed against the current provider contract.
+- [ ] StartPay URL selection cannot send sandbox customers to production or vice versa.
+- [ ] Continue On Fail output is safe, useful, and does not leak sensitive values.
+- [ ] Duplicate callbacks cannot trigger duplicate fulfilment.
+- [ ] Restart, timeout, retry, and provider-unavailable scenarios are exercised.
+- [ ] Downstream n8n item linking behaves as expected.
+- [ ] A reconciliation process can identify pending and unverified transactions.
+
+Record the tested n8n version, provider environment, test date, and observed result for each item.
+
+## Known limitations
+
+1. No automated unit or integration tests are included in the current package.
+2. The `response.errors` truthiness check can mis-handle an empty array.
+3. API response objects are accessed without runtime schema validation.
+4. The amount UI label says Toman, but the source sends the entered number unchanged; verify the current provider's required unit and do not assume a conversion occurs.
+5. Create Payment returns both production-style and sandbox-style StartPay URL fields when enabled, independent of the selected environment.
+6. Verification treats only code `100` as `verified: true`; duplicate/already-verified semantics are not modeled as a durable payment state.
+7. No internal order ID, transaction ID, or idempotency key is created or persisted by the node.
+8. Continue On Fail returns only an error message and loses structured operation/provider context.
+9. The unverified-payment operation assumes `response.data` is an array.
+10. Incoming item fields and explicit `pairedItem` metadata are not preserved in the mapped output.
+11. Merchant ID is configured as a regular string field rather than a password-masked field.
+12. The package uses wildcard n8n dependency versions and has no declared tested compatibility matrix.
+13. The build copies an SVG asset, but the current checked-in `zarinpal.svg` is empty (0 bytes); a valid icon should be added.
+14. No publish or production-deployment verification is included in the repository evidence.
+
+## Production-readiness roadmap
+
+Prioritize the following before considering real-money usage:
+
+### Priority 0 — correctness and financial safety
+- Correctly interpret the provider's documented `errors` response shape.
+- Confirm and document the exact amount unit and enforce finite/positive/range validation.
+- Select one environment-aware payment redirect URL.
+- Validate all API response shapes before accessing nested fields.
+- Define duplicate verification and already-verified behavior explicitly.
+- Require durable order/authority/amount association and atomic, idempotent fulfilment in the surrounding system.
+
+### Priority 1 — reliability and operations
+- Add automated unit tests with representative provider fixtures.
+- Add integration tests against the official sandbox.
+- Return structured, redacted errors with operation and provider status context.
+- Add safe timeout/retry policy that does not create duplicate payment requests.
+- Preserve or deliberately document n8n item-linking behavior.
+- Add reconciliation guidance for pending/unverified payments.
+
+### Priority 2 — packaging and maintenance
+- Replace the empty SVG with a valid node icon.
+- Pin supported n8n dependency versions and test a compatibility matrix.
+- Add lint, test, and type-check scripts plus CI.
+- Review package contents, licensing consistency, and release process before publishing.
+
+## Troubleshooting
+
+| Symptom | Checks |
 |---|---|
-| valid sandbox request | authority returned |
-| empty `errors: []` response | not treated as failure |
-| provider validation error | structured failure |
-| zero/negative amount | rejected before request |
-| wrong amount on verify | no fulfillment |
-| callback replay | no duplicate fulfillment |
-| already-paid order | no second fulfillment |
-| malformed response | integration error |
-| provider timeout | retriable/unknown state |
-| sandbox credential | sandbox payment URL only |
-| production credential | production payment URL only |
-| continue-on-fail enabled | context-preserving error item |
-| unverified response shape changes | clear schema error |
+| Node is not visible in n8n | Rebuild, verify the custom extension path, restart n8n, and inspect startup logs |
+| Credential type is missing | Confirm the compiled credential entry is registered and available to the n8n installation |
+| Provider authentication fails | Check Merchant ID, selected environment, and current provider requirements |
+| Payment request fails | Inspect the provider error code and confirm amount, callback URL, and description constraints |
+| Verification reports false | Check the provider response code and ensure the original authority and exact stored amount are used |
+| Customer is redirected to the wrong payment page | Review both returned StartPay URL fields and enforce environment-aware selection downstream |
+| Successful response is treated as an error | Inspect the response's `errors` value; an empty array is truthy in the current implementation |
+| Build fails while copying icon | Confirm the source SVG exists; note that the current file is empty and should be replaced with valid SVG content |
+| Workflow creates multiple payment requests | Check the number of incoming items and ensure one intended request per order/payment attempt |
 
-## Production Hardening Roadmap
+## License and contribution notes
 
-A production-oriented next version should add:
+The package metadata currently declares **MIT**. Confirm that the repository's license file and project-level licensing policy agree before redistributing or publishing the package.
 
-1. correct empty-error detection,
-2. verified amount-unit contract,
-3. environment-aware single payment URL,
-4. runtime parameter validation,
-5. typed provider-response validation,
-6. idempotent callback/verification semantics,
-7. internal order/payment identity support,
-8. structured error taxonomy,
-9. retry classification,
-10. safer `continueOnFail` output,
-11. integration tests with mocked provider responses,
-12. sandbox end-to-end tests,
-13. lint/typecheck/test scripts,
-14. pinned/tested n8n dependency compatibility,
-15. valid SVG node icon,
-16. consistent license metadata,
-17. CI build and test workflow,
-18. release/versioning policy.
+Contributions should include focused changes, tests for payment and failure paths, and updated documentation. Never include real Merchant IDs, customer data, or payment credentials in commits, fixtures, screenshots, or issue reports.
 
-## Interview Defense
+## References
 
-A concise technical explanation:
+- [Zarinpal Developer Documentation](https://docs.zarinpal.com/)
+- [n8n Custom Nodes Documentation](https://docs.n8n.io/integrations/creating-nodes/)
 
-> This project demonstrates how to build an n8n community node in TypeScript with a dedicated credential type and multiple payment operations. I would not describe the current version as production-ready payment infrastructure because payment integrations require stronger guarantees than ordinary API nodes. The current code needs corrected error-shape handling, explicit amount semantics, environment-safe redirect URLs, response validation, idempotent verification behavior, and automated tests. The architectural goal is to keep the custom node focused on provider communication while durable order state and exactly-once fulfillment remain in the application workflow.
+---
 
-That framing is stronger than treating a successful API request as a complete payment system.
-
-## License
-
-The repository currently contains inconsistent license metadata: `package.json` declares MIT while the previous README used proprietary wording. Resolve that mismatch before publication or distribution.
+**Repository:** https://github.com/kooroosh1363/agentic-automation-lab  
+**Project path:** `44-custom-node-zarinpal/`  
+**Package:** `n8n-nodes-zarinpal`  
+**License declared in package metadata:** MIT
