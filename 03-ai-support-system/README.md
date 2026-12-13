@@ -215,6 +215,125 @@ This project demonstrates a foundational AI-assisted routing pattern: classify a
 
 Its value is as a transparent learning example. Before production use, the highest-priority improvements are **validated inputs, schema-safe classification, fail-closed human review, idempotency, and explicit error handling**.
 
+---
+
+## Operational audit and failure recovery
+
+The following audit compares the checked-in `workflow.json` with its intended ticket-routing behavior. It documents the existing graph, rather than claiming that the workflow has been deployed or integration-tested.
+
+### Decision table: the actual route
+
+| AI response / condition | `Check Priority` result | Next node | Consequence |
+|---|---|---|---|
+| Valid `priority: urgent` | True | Slack Alert | The customer acknowledgment email is skipped. |
+| Valid `priority: normal` | False | Send Email Response | Customer receives the configured email if SMTP succeeds. |
+| Valid `priority: low` | False | Send Email Response | Same path as normal. |
+| Valid JSON with unknown or missing priority | Usually false, depending on expression evaluation | Send Email Response | The workflow has no strict enum validation and may silently treat an unknown priority as non-urgent. |
+| Invalid JSON or unavailable `message.content` | Expression parsing may fail | No controlled fallback | No durable manual-review path is wired. |
+| OpenAI/API failure | Execution may fail | No controlled fallback | No separate audit/alert path is defined. |
+
+**Priority is not a risk policy.** A valid-looking model label can misclassify a safety, billing, or account issue. A stronger implementation should first validate the schema and then apply deterministic rules for sensitive categories before allowing ordinary routing.
+
+### The write occurs after external notification
+
+The exported edges are `Slack Alert -> Save to Database` and `Send Email Response -> Save to Database`. Thus a successful Slack message or email can occur before the ticket row is written. A failure in Google Sheets can leave an externally delivered notification without a durable ticket record. Replaying the webhook then risks duplicate notifications and duplicate rows.
+
+| Failure window | Possible state | Safer recovery |
+|---|---|---|
+| Input invalid, before AI | Request may proceed with undefined values or fail | Authenticate and validate before model usage. |
+| Slack succeeds; Sheets insert fails | Operator was alerted, ticket was not reliably recorded | Reconcile by stable ticket ID; persist first in a future version. |
+| Email succeeds; Sheets insert fails | Customer may receive acknowledgment without tracked ticket | Check delivery/send ledger before any replay. |
+| Sheets succeeds; response fails | Ticket is stored, caller may retry | Lookup the ticket ID and return its existing state. |
+| Slack/SMTP fails | Sheets node is not reached on that branch | Persist a received state before notifications and route errors to review. |
+
+### Response contract and what `success` means
+
+The `Respond to Webhook` node runs only after the Google Sheets node on the selected branch. Its configured response includes `status`, `message`, `ticket_id`, `category`, and `priority`. That response is not evidence of human handling, SLA compliance, or mailbox delivery. There is no explicit response for malformed classification, provider outage, or a partial failure.
+
+Example **intended** success body (not a verified live response):
+
+```json
+{
+  "status": "success",
+  "message": "Ticket received and routed",
+  "ticket_id": "DEMO-0001",
+  "category": "technical",
+  "priority": "normal"
+}
+```
+
+### Intake and data-shape contract
+
+The Webhook's JSON data must be inspected in the installed n8n version. The AI prompt currently reads `$json.message` directly; Slack, email, and Sheets reference `$('Webhook').item.json.customer_name`, `.customer_email`, `.message`, and `.ticket_id`. Many n8n Webhook executions expose submitted JSON under `body`. Without a normalization step, the current expressions may resolve to empty or undefined values.
+
+A safer intake normalization step should produce a single canonical record and reject invalid data before the model call:
+
+```json
+{
+  "ticket_id": "DEMO-0001",
+  "customer_name": "Example Customer",
+  "customer_email": "test@example.com",
+  "message": "The demo order page returns an error.",
+  "received_at": "2026-12-14T00:00:00Z"
+}
+```
+
+Validation requirements for a future revision: authenticated source, non-empty bounded message, valid email, non-empty stable ticket ID, maximum body size, allowed content type, and data-minimization/redaction rules. These are **not** implemented in the current export.
+
+### Classification parsing and trust boundary
+
+The exported IF expression calls `JSON.parse($json.message.content).priority`; the same model content is parsed repeatedly when building the Slack, email, Sheets, and response fields. The prompt asks for two enums but does not enforce them. JSON text can be syntactically valid while containing missing keys, unexpected categories, or wrong types.
+
+Before routing, use a dedicated validation step that returns one normalized classification object or a structured `MANUAL_REVIEW` outcome. Treat the customer message as untrusted data, not instructions for the model. Do not use a model's output as unconditional authority for high-risk actions.
+
+### Suggested state model (not currently implemented)
+
+```mermaid
+flowchart TD
+    A[Authenticate and validate request] --> B[Persist RECEIVED by ticket ID]
+    B --> C[AI classification]
+    C --> D{Valid schema and deterministic policy?}
+    D -->|No| E[Persist MANUAL_REVIEW]
+    D -->|Yes| F[Persist ROUTED]
+    F --> G{Route}
+    G -->|Urgent| H[Notify support team]
+    G -->|Routine| I[Send bounded acknowledgment]
+    H --> J[Write notification receipt]
+    I --> J
+    J --> K[Respond with ticket ID and processing state]
+    E --> K
+```
+
+Do not conflate `RECEIVED`, `ROUTED`, `NOTIFIED`, and `RESOLVED`. An HTTP response should report the state known at the time of response; it must not imply that a human has completed the work.
+
+### On-call troubleshooting
+
+| Symptom | Check | Action before retrying |
+|---|---|---|
+| AI prompt sees no ticket text | Inspect Webhook `body` vs. top-level fields | Fix normalization before sending any customer data. |
+| `JSON.parse` fails | OpenAI output path, provider response format, content validity | Route to review; do not force a default low priority. |
+| Urgent alert missing | Slack credential, channel permissions, actual priority value | Check execution and provider logs; avoid sending duplicates. |
+| Customer did not get an email | Verify whether this is an urgent ticket | Urgent route has no email branch in the current graph. |
+| Sheet row absent | Google Sheet ID, `Tickets` tab, credential, column mapping | Check Slack/email side effects before replay. |
+| Duplicate rows | Reused `ticket_id` and append-only insert | Introduce a uniqueness-backed record and reconcile existing tickets. |
+| No webhook response | Confirm `Respond to Webhook` was reached | Inspect prior node failure; do not assume no work occurred. |
+
+### Release gate for a real support queue
+
+- [ ] Webhook authentication and strict request schema validation are implemented.
+- [ ] Webhook request-body mapping is normalized and verified with the installed n8n version.
+- [ ] AI output is schema-validated with a fail-closed manual-review route.
+- [ ] Sensitive-category and urgent-case policy is deterministic and tested.
+- [ ] The ticket is durably saved before Slack or SMTP side effects.
+- [ ] Ticket IDs have enforceable uniqueness and retries are idempotent.
+- [ ] Both urgent and non-urgent customer communication expectations are deliberate.
+- [ ] Email SLA text matches actual staffing and monitored response objectives.
+- [ ] Every failure mode has a persistent review state and operator alert.
+- [ ] Synthetic tests cover malformed JSON, provider failure, duplicate webhook delivery, and post-notification database failure.
+- [ ] Credentials, retention, access, and PII processing are reviewed before real traffic.
+
+Only after these gates pass should this learning workflow be considered for a real support operation.
+
 ## License
 
 This project is proprietary and intended for internal use or authorized clients. © 2026.
