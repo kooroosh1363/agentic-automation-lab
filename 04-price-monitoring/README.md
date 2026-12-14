@@ -122,6 +122,90 @@ For a production adaptation, add validated source parsing, deterministic matchin
 | Duplicate sheet rows | Multiple incoming branches, retries and missing idempotency keys |
 | No scheduled run | Workflow active state, timezone and n8n scheduler health |
 
+## Graph-level audit: alert fan-out and history integrity
+
+The following observations are based on the committed `workflow.json`, not on live execution results.
+
+| Exported connection | Observed implication |
+|---|---|
+| `Check Significant Changes` true output → **Telegram Alert** and **Email Alert** | Both notifications are parallel branches, not an ordered sequence. One notification may succeed while the other fails. |
+| Telegram Alert → **Save to History** | Successful Telegram branch can independently append a history row. |
+| Email Alert → **Save to History** | Successful email branch can independently append another history row. |
+| `Check Significant Changes` false output → **Save to History** | The non-alert path also writes a row. |
+
+**Important:** On an alerting execution, two successful notification branches may cause **two history append operations**. The current workflow has no explicit join or run-level deduplication before persistence, so do not interpret sheet row count as the count of monitored observations. Conversely, a failed notification can prevent its branch from reaching the history node. A reporting system must distinguish observations, notification attempts, and delivery receipts.
+
+### Misleading significance check
+
+The IF node uses a string `isNotEmpty` operation on the expression `JSON.parse($json.message.content).significant_changes.length`. The intended rule is **number of qualifying changes greater than zero**, but the exported condition does not explicitly compare a number with zero. In particular, string conversion of the number `0` can produce nonempty text. This needs an explicit numeric IF expression, such as testing a validated array's `.length > 0`, followed by a controlled test with empty and nonempty arrays.
+
+### History is currently not a normalized price database
+
+The `Save to History` node stores `prices` as `JSON.stringify($('Scrape Competitor Prices').item.json)`, which can include the full HTTP response metadata rather than a normalized, per-product price list. Meanwhile, `Get Price History` outputs sheet rows, but there is no node that extracts the latest saved record per product or calculates a prior/current pair. As a result, **neither the AI prompt's current_prices/previous_prices nor a reproducible price-change percentage is established by the graph**.
+
+Recommended canonical observation:
+
+```json
+{
+  "observation_id": "SKU-123:2026-12-15T09:00:00Z",
+  "product_id": "SKU-123",
+  "source_url": "https://example.org/product/sku-123",
+  "observed_at": "2026-12-15T09:00:00Z",
+  "currency": "USD",
+  "price": 88.0
+}
+```
+
+Use a stable product identifier and an observation timestamp; store the original source evidence separately if needed. Never mix prices in different currencies without an explicit conversion policy, and do not divide by a zero or missing baseline.
+
+## Suggested safe processing design
+
+```mermaid
+flowchart TD
+    A[Scheduled fetch] --> B[Validate source response]
+    B --> C[Parse product IDs, prices, currencies]
+    C --> D[Load prior observation by product]
+    D --> E[Calculate numeric price changes]
+    E --> F[Persist one observation per product and run]
+    F --> G{Validated significant change?}
+    G -->|No| H[Finish without alert]
+    G -->|Yes| I[Generate optional AI narrative]
+    I --> J[Validate narrative and recipient policy]
+    J --> K[Send alerts with delivery receipts]
+    K --> L[Record per-channel outcome]
+```
+
+The diagram is a **proposed next iteration**, not functionality already present in the export. Persisting observations before notification ensures the price evidence remains available even if Telegram, email, or the model provider fails. A uniqueness constraint such as `(product_id, observed_at, source_id)` makes retries less likely to produce duplicate observations; true concurrency safety requires a transactional datastore.
+
+## Operator runbook and failure matrix
+
+| Scenario | What to inspect | Recommended response |
+|---|---|---|
+| Schedule did not run at expected time | Effective workflow timezone and cron `0 9 * * *` | Verify the timezone setting, then perform an authorized controlled run. |
+| Source returned HTML rather than prices | HTTP `fullResponse` body and content type | Add a compliant parser or prefer an official structured feed. |
+| Sheet is empty on first run | `Get Price History` result and downstream item count | Define a seed-baseline path; do not fabricate a previous price. |
+| AI output is malformed or fields absent | OpenAI output path and JSON schema | Fail closed on alerting; preserve the raw observation for review. |
+| 0 significant changes triggers alerts | IF `isNotEmpty` string condition | Replace with numeric `length > 0` after array validation. |
+| Two history rows for one schedule | Both alert branches feed the append node | Consolidate before persistence, or write once upstream. |
+| Telegram succeeds but email fails | Per-branch n8n execution and provider response | Record partial delivery; retry only the failed channel with deduplication. |
+| Price change is unexpectedly large | Parsing, unit, currency, source and prior product match | Quarantine the observation until verified. |
+
+### Release checklist
+
+- [ ] Authorized source and stable parse contract confirmed.
+- [ ] Request timeouts, rate limits, and source-change detection in place.
+- [ ] Normalized product identifiers and currency-specific numeric prices validated.
+- [ ] Empty-history bootstrap behavior defined.
+- [ ] Prior/current values joined deterministically, not inferred by the model.
+- [ ] Correct numeric threshold, including exactly 10%, tested.
+- [ ] One history write per intended observation, even on alert fan-out.
+- [ ] Telegram and email outcomes tracked independently.
+- [ ] A persistent retry/incident queue exists for delivery failures.
+- [ ] Secrets, recipient permissions and price-data retention reviewed.
+- [ ] Tested failure injection covers API, Sheets, model, and notification outages.
+
+These checks are a plan, **not passed tests**. No deployment, live scrape, or integration run is claimed.
+
 ## Files
 
 - [workflow.json](workflow.json) — n8n export (requires configuration and validation).
