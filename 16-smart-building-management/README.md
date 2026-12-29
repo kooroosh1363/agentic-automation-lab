@@ -1,233 +1,100 @@
 # Smart Building Management with IoT
 
-![Level](https://img.shields.io/badge/Level-Intermediate-0D6EFD)
+**Exercise 16 · Intermediate · n8n** | [Workflow JSON](workflow.json) · [Test a reading](#test-a-reading) · [Check the routing](#check-the-routing) · [Daily report](#daily-report)
 
+Send a room reading to n8n and follow it through an OpenAI assessment, a routing decision and a Google Sheets log. Depending on the assessment, the workflow can also send a Telegram alert or post HVAC and lighting recommendations to a building management system (BMS).
 
-##  Description
+> **Use a mock BMS for this exercise.** The HTTP node forwards model-generated text directly. Keep physical controls and emergency systems independent of this demo.
 
+![n8n workflow showing sensor processing and scheduled reporting](screenshots/workflow-diagram.png)
 
-A comprehensive IoT and smart building automation system that processes real-time sensor data (temperature, humidity, CO2, motion, energy), detects anomalies using AI, automatically adjusts HVAC and lighting systems, triggers emergency alerts, and generates daily analytical reports for facility managers.
+## Set up a test environment
 
+Import [workflow.json](workflow.json) into n8n and keep the workflow inactive during manual tests. Use synthetic readings and store secrets in n8n credentials.
 
-## 🔧 Nodes Used
+| Integration | Configuration |
+| --- | --- |
+| OpenAI | Connect both AI nodes. The export selects `gpt-4` and expects a JSON string in `message.content`. Inspect the output if you change models or node versions. |
+| Google Sheets | Connect both Sheets nodes, replace `YOUR_GOOGLE_SHEET_ID` in each and create a tab called `SensorLogs`. Use the header row below. |
+| Telegram | Connect a test bot and replace `YOUR_FACILITY_MANAGER_CHAT_ID` with a private test chat ID. |
+| BMS | In **Adjust HVAC & Lighting**, replace the placeholder URL with a mock POST endpoint. Remove the sample Authorization header or configure a test credential. |
+| Email | For the scheduled branch, connect SMTP and replace both sample addresses with test addresses. |
 
+Paste this tab-separated row into cell A1 of `SensorLogs` and verify that each field occupies one column.
 
-- **Webhook** - Receives real-time data from IoT sensors
+```text
+timestamp	sensor_id	zone	temperature	humidity	co2	energy_kwh	motion	risk_level	anomaly_type	hvac_action
+```
 
-- **Code Node** - Enriches sensor data with timestamps and building zones
+## Test a reading
 
-- **OpenAI GPT-4** - AI anomaly detection and daily report generation
+In **IoT Sensor Webhook**, start listening for a test event. Copy the Test URL for `POST iot-sensor-data` into the command below.
 
-- **Switch Node** - Routes actions based on risk level (Emergency, High Risk, Normal)
+```bash
+TEST_URL='REPLACE_WITH_N8N_TEST_URL'
+curl -i -X POST "$TEST_URL" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "sensor_id": "SENS-042",
+    "zone": "Meeting Room A",
+    "temperature": 22.5,
+    "humidity": 45,
+    "co2": 650,
+    "motion": true,
+    "energy_kwh": 1.2
+  }'
+```
 
-- **Telegram** - Sends instant emergency alerts to facility managers
+Use °C for temperature, percent for humidity, ppm for CO₂ and kWh for energy. Send one reading per request. The webhook waits for the last node to finish.
 
-- **HTTP Request** - Communicates with Building Management System (BMS) APIs to adjust HVAC/Lighting
+1. Inspect **Process Sensor Data**. Expect `building_zone` to be `Meeting Room A`, `sensor_id` to be `SENS-042` and `temperature` to be `22.5`.
+2. If you see `Main Hall`, a random sensor ID or missing readings, check the webhook output. The exported code reads the top level. If the payload is under `body`, replace the first declaration in **Process Sensor Data** in your imported copy with the following lines.
 
-- **Google Sheets** - Logs sensor data and incident reports
+   ```js
+   const input = $input.first().json;
+   const sensorData = input.body ?? input;
+   ```
 
-- **Schedule Trigger** - Triggers daily analytical reports
+3. Send the reading again after any edits. Confirm the AI prompt contains the measurements and check the resulting row in `SensorLogs`. The `hvac_action` column records a recommendation even when no HTTP request was sent.
 
-- **Email Send** - Delivers daily summary reports
+## Check the routing
 
+For a repeatable manual test, pin this sample output on **AI Anomaly Analysis** after running the sensor nodes. Change the two routing fields inside the string for each test. Unpin the output when finished.
 
-## 🔄 Workflow Diagram
+```json
+{
+  "message": {
+    "content": "{\"requires_emergency_alert\":false,\"risk_level\":\"high\",\"anomaly_type\":\"High Temp\",\"hvac_recommendation\":\"Increase cooling\",\"lighting_recommendation\":\"Maintain current\",\"summary\":\"Test reading above target.\"}"
+  }
+}
+```
 
+| `requires_emergency_alert` | `risk_level` | Expected destination |
+| --- | --- | --- |
+| `true` | `critical` | Telegram test chat, then Sheets |
+| `false` | `high` | Mock BMS, then Sheets |
+| `false` | `low` or `medium` | Sheets directly |
+| `false` | `critical` | Sheets directly via fallback |
 
-![Workflow Diagram](screenshots/workflow-diagram.png)
+**The alert rule checks the boolean flag.** A `critical` label alone falls through to the output named `normal`. If both rules match (`true` and `high`), check the Switch node’s match settings in your imported copy.
 
+For the sample above, look for a POST containing `zone`, `hvac_action` and `lighting_action` at the mock endpoint. If the log row is missing, inspect the Telegram or HTTP execution first. A failure there can stop the branch before it reaches Sheets.
 
-## ⚙️ How It Works
+## Daily report
 
+**Daily Report Schedule** uses `0 8 * * *` (08:00 in the configured schedule timezone). Check the timezone against the building’s local time. The separate after-hours calculation uses the JavaScript runtime clock and flags hours before 08:00 or from 19:00 onward.
 
-### Phase 1: Real-time Data Ingestion
+The export has two limitations that affect the email totals.
 
-1. **Sensor Webhook**: Receives JSON payloads from IoT sensors containing environmental and operational data.
+- **Fetch Yesterday Logs** reads the sheet without a date filter.
+- **AI Daily Report Generation** inserts only `$input.first().json` into the prompt. It does not aggregate all rows.
 
-2. **Data Enrichment**: The Code Node adds metadata like timestamps, building zones, and determines if it's after working hours.
+To produce a daily summary, filter timestamps from yesterday’s local midnight up to, but excluding, today’s midnight. Compute counts and averages in code, then pass one summary item to the AI node for narration.
 
+**Verification exercise:** Add two readings from yesterday at 20 °C and 24 °C and one from today at 30 °C. After implementing the filter and aggregation, check that one test email reports two readings averaging 22 °C.
 
-### Phase 2: AI Analysis & Risk Assessment
+## License and contributions
 
-1. **Anomaly Detection**: GPT-4 analyzes the enriched data to identify unusual patterns (e.g., sudden temperature spikes, high CO2, unauthorized motion).
+This workflow is provided as-is for educational and commercial use. Forks and improvements are welcome.
 
-2. **Risk Routing**: The Switch Node categorizes the event into three paths:
-
-   - **Emergency**: Critical issues (e.g., fire, gas leak) requiring immediate human intervention.
-
-   - **High Risk**: Significant anomalies requiring automated system adjustments.
-
-   - **Normal**: Routine data logging.
-
-
-### Phase 3: Automated Response
-
-1. **Emergency Alert**: Sends an urgent Telegram message to the facility manager.
-
-2. **System Adjustment**: Calls the Building Management API to automatically adjust HVAC and lighting based on AI recommendations.
-
-3. **Database Logging**: All events and sensor readings are securely logged in Google Sheets.
-
-
-### Phase 4: Daily Reporting
-
-1. **Scheduled Trigger**: Runs every morning to fetch the previous day's logs.
-
-2. **AI Report Generation**: GPT-4 analyzes the day's data to calculate averages, identify energy waste, and generate actionable recommendations.
-
-3. **Email Delivery**: A comprehensive daily report is emailed to the management team.
-
-
-## 🚀 How to Use
-
-
-### Prerequisites
-
-
-- n8n instance (self-hosted or cloud)
-
-- OpenAI API key
-
-- Google Sheets account
-
-- Telegram Bot Token
-
-- Email account (SMTP)
-
-- Access to a Building Management System (BMS) API (or mock API for testing)
-
-
-### Setup Steps
-
-
-1. **Import Workflow**
-
-   - Open n8n and import `workflow.json`.
-
-
-2. **Configure Webhook**
-
-   - Copy the production URL for the `IoT Sensor Webhook`.
-
-   - Use this URL in your IoT devices, MQTT bridge, or testing tools (like Postman) to send JSON payloads.
-
-
-3. **Configure OpenAI**
-
-   - Connect your OpenAI API credentials to both AI nodes.
-
-
-4. **Configure Google Sheets**
-
-   - Connect your Google Sheets OAuth2 account.
-
-   - Update `YOUR_GOOGLE_SHEET_ID`.
-
-   - Create a sheet named "SensorLogs" with columns: timestamp, sensor_id, zone, temperature, humidity, co2, energy_kwh, motion, risk_level, anomaly_type, hvac_action.
-
-
-5. **Configure Telegram & Email**
-
-   - Connect your Telegram Bot API and update `YOUR_FACILITY_MANAGER_CHAT_ID`.
-
-   - Update `building-management@yourcompany.com` and `facility-manager@yourcompany.com` with your actual email addresses.
-
-
-6. **Configure BMS API**
-
-   - Update the `Adjust HVAC & Lighting` HTTP Request node with your actual Building Management API URL and `YOUR_BUILDING_API_KEY`.
-
-
-7. **Activate Workflow**
-
-   - Toggle the workflow to "Active".
-
-
-## 🔐 Credentials Required
-
-
-- **OpenAI API**: OpenAI API key
-
-- **Google Sheets OAuth2**: Google Sheets API access
-
-- **Telegram Bot API**: Telegram Bot Token
-
-- **SMTP Email**: Email sending credentials
-
-- **BMS API Key**: API key for your Building Management System
-
-
-##  Use Cases
-
-
-- **Commercial Buildings**: Optimize energy usage and maintain comfortable environments.
-
-- **Data Centers**: Monitor server room temperatures and humidity in real-time.
-
-- **Smart Factories**: Track environmental conditions on the production floor.
-
-- **Corporate Offices**: Automate lighting and HVAC based on room occupancy.
-
-
-## 🔧 Customization Ideas
-
-
-- **MQTT Integration**: Use an MQTT trigger node instead of Webhooks for direct IoT device communication.
-
-- **Predictive Maintenance**: Train an AI model to predict equipment failures based on historical energy and vibration data.
-
-- **Digital Twin Dashboard**: Connect the Google Sheets data to a tool like Grafana or PowerBI for a real-time 3D building dashboard.
-
-- **Occupancy Tracking**: Integrate with Wi-Fi or Bluetooth beacons to get more accurate room occupancy data.
-
-
-## 📝 Notes
-
-
-- **Webhook Payload**: Ensure your IoT devices send a valid JSON payload containing at least `temperature`, `humidity`, `co2`, `motion`, and `energy_kwh`.
-
-- **API Rate Limits**: If you have thousands of sensors, consider batching the data before sending it to the AI node to avoid rate limits and high API costs.
-
-- **Emergency Testing**: Test the emergency routing carefully to ensure critical alerts are never blocked or delayed.
-
-
-## 🐛 Troubleshooting
-
-
-**Issue**: Webhook not receiving data
-
-- **Solution**: Ensure the workflow is "Active" and you are using the Production URL, not the Test URL.
-
-
-**Issue**: AI node returning errors
-
-- **Solution**: Check if the sensor data format matches the prompt expectations. Ensure your OpenAI API key has sufficient credits.
-
-
-**Issue**: HVAC API call failing (401/403)
-
-- **Solution**: Verify your BMS API token and ensure it has the necessary permissions to adjust settings.
-
-
-## 📄 License
-
-
-This workflow is provided as-is for educational and commercial use.
-
-
-## 🤝 Contributing
-
-
-Feel free to fork, modify, and improve this workflow for your specific smart building needs.
-
-
-\---
-
-
-**Created for**: agentic-automation-lab
-
-**Exercise**: 16 - Smart Building Management with IoT
-
-**Author**: Koroosh
-
-**Date**: 2026
+Created by **Koroosh** for [agentic-automation-lab](../) · 2026
