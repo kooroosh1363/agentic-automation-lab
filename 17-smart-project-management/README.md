@@ -1,211 +1,105 @@
 # Smart Project Management with AI
 
-![Level](https://img.shields.io/badge/Level-Intermediate-0D6EFD)
+**Exercise 17 · Intermediate · n8n** | [Import file](workflow.json) · [Test a request](#test-a-request) · [Verify assignment](#verify-assignment) · [Weekday report](#weekday-report)
 
+Turn a free-text request into a task in Google Sheets and announce the assignment in Slack. OpenAI extracts the task details. JavaScript selects the assignee using the team’s skills and recorded hours. A separate scheduled branch drafts a project update by email.
 
-## 📋 Description
+> **Two details matter for repeat runs.** If nobody matches a requested skill, everyone becomes eligible. The workflow calculates the assignee’s new workload in memory but leaves the team sheet unchanged.
 
+![n8n canvas showing the task intake and scheduled email branches](screenshots/workflow-diagram.png)
 
-An intelligent project management automation system that streamlines task creation, optimizes resource allocation, and provides proactive risk analysis. It uses AI to parse raw requests into structured tasks, assigns them to team members based on skills and current workload, and generates daily health reports to keep project managers informed of bottlenecks and progress.
+## Set up the lab
 
+Import [workflow.json](workflow.json) into n8n. Keep the workflow inactive during manual tests and use a test spreadsheet, a private Slack channel and a test mailbox.
 
-##  Nodes Used
+| Nodes | Configuration |
+| --- | --- |
+| **AI Task Parser** and **AI Risk & Progress Analysis** | Connect OpenAI credentials. The export selects `gpt-4`. Both downstream consumers expect a JSON string in `message.content`. |
+| **Fetch Team Workload**, **Save Task to DB** and **Fetch All Tasks** | Connect Google Sheets and replace `YOUR_GOOGLE_SHEET_ID` in all three nodes with the same spreadsheet ID. |
+| **Notify Team on Slack** | Connect a bot with access to the test channel and replace `#project-updates`. |
+| **Send Daily Report Email** | Connect SMTP and replace the example sender and recipient addresses. |
 
+Create two tabs. Paste each tab-separated block into cell A1 of the matching tab.
 
-- **Webhook** - Receives raw task requests from various sources
+**TeamMembers** — use numeric cells for `current_hours` and comma-separated text for `skills`.
 
-- **OpenAI GPT-4** - Parses task details and analyzes project health/risks
+```text
+name	email	slack_id	skills	current_hours
+Mina	mina@example.com	U001	Python, SQL	8
+Sam	sam@example.com	U002	Python, React	4
+Alex	alex@example.com	U003	Design	2
+```
 
-- **Google Sheets** - Acts as the database for team members and active tasks
+**Tasks** — leave the rows below the headers empty for the first run.
 
-- **Code Node** - Implements smart resource allocation and workload balancing logic
+```text
+task_id	title	description	priority	estimated_hours	assigned_to	status	created_at	deadline
+```
 
-- **Slack** - Notifies the team about new task assignments
+## Test a request
 
-- **Schedule Trigger** - Triggers daily project health reports
+Start listening for a test event in **Task Request Webhook**. Paste its Test URL for `POST new-task-request` into the command below.
 
-- **Email Send** - Delivers daily analytical reports to the project manager
+```bash
+TEST_URL='REPLACE_WITH_N8N_TEST_URL'
+curl -i -X POST "$TEST_URL" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "request_text": "Fix the CSV export bug in Python. High priority. Estimate 3 hours.",
+    "requester": "Taylor"
+  }'
+```
 
+Inspect the webhook output before relying on the result. The export reads both fields at the top level. If your webhook puts them inside `body`, update these references in your imported copy.
 
-## 🔄 Workflow Diagram
+| Location | Value for a nested payload |
+| --- | --- |
+| **AI Task Parser** → Raw Request | `{{ $json.body.request_text }}` |
+| **AI Task Parser** → Requested By | `{{ $json.body.requester }}` |
+| **Smart Assignment Logic** → created_by | `$('Task Request Webhook').first().json.body.requester` |
 
+The webhook waits for the last node. If Slack fails, check **Tasks** before retrying. The append happens first, and a retry can create a second task.
 
-![Workflow Diagram](screenshots/workflow-diagram.png)
+## Verify assignment
 
+The model may infer extra skills from the request. To test the assignment rules independently, pin this sample output on **AI Task Parser** and rerun the manual test with the sample team.
 
-## ⚙️ How It Works
+```json
+{
+  "message": {
+    "content": "{\"title\":\"Fix CSV export\",\"description\":\"Repair CSV export in Python.\",\"priority\":\"high\",\"estimated_hours\":3,\"required_skills\":[\"Python\"],\"task_type\":\"bug\"}"
+  }
+}
+```
 
+**Expected result**
 
-### Phase 1: Task Ingestion & AI Parsing
+ Mina and Sam match Python. Sam has fewer recorded hours, so **Smart Assignment Logic** returns `assigned_to: Sam`, `previous_workload: 4` and `new_workload: 7`. Alex has fewer hours overall but lacks Python.
 
-1. **Webhook Trigger**: Receives a raw, unstructured task request (e.g., from an email, form, or chat).
+Check that **Tasks** contains a new `TASK-` ID, status `To Do` and a deadline three calendar days after creation. Compare the ID with the Slack message. Slack formats the date using `fa-IR`, while the sheet receives an ISO timestamp.
 
-2. **AI Parsing**: GPT-4 analyzes the text and extracts structured data: Title, Description, Priority, Estimated Hours, Required Skills, and Task Type.
+Change only `required_skills` in the pinned response to explore the other cases.
 
+| Required skills | Expected assignee | Reason |
+| --- | --- | --- |
+| `["SQL"]` | Mina | Only Mina lists SQL. |
+| `["SQL", "React"]` | Sam | Matching any one skill is enough. Sam has fewer hours than Mina. |
+| `["Go"]` or `[]` | Alex | With no matches, the code compares the entire team. |
 
-### Phase 2: Smart Resource Allocation
+Skill matching ignores case and compares whole skill names. Equal workloads favor the later matching row. If hours arrive as strings, the comparison can put `"10"` before `"4"`. Check the **Fetch Team Workload** output for numeric values and at least one team member.
 
-1. **Fetch Workload**: The system retrieves the current workload and skills of all team members from the "TeamMembers" Google Sheet.
+Deadlines use **1 calendar day** for `critical`, **3** for `high` and **7** for all other priorities. Unpin the parser after testing. To make future assignments reflect new work, update `TeamMembers.current_hours` manually or add a write-back step.
 
-2. **Allocation Logic**: The Code Node filters members by required skills and selects the one with the lowest current workload (in hours).
+## Weekday report
 
-3. **Task Creation**: The task is saved to the "Tasks" sheet with an automatically calculated deadline based on priority.
+**Daily Report Schedule** runs at 17:00 Monday through Friday (`0 17 * * 1-5`). Confirm the schedule timezone before activation.
 
-4. **Team Notification**: A Slack message is sent to the project channel announcing the new assignment.
+The report is a demonstration. **Fetch All Tasks** reads the sheet without filtering by status, but the AI prompt uses only `$input.first().json`. The task schema also lacks a completion timestamp, so the email cannot reliably count tasks completed today.
 
+For a project-wide report, record `completed_at` on completion, aggregate the rows into one item and calculate totals before asking the model for a summary. Test with one open task and one task completed today. Verify that a single email shows one active task and one completion.
 
-### Phase 3: Daily Health & Risk Analysis
+## License and contributions
 
-1. **Scheduled Trigger**: Runs every weekday evening to review all active tasks.
+This workflow is provided as-is for educational and commercial use. Forks and improvements are welcome.
 
-2. **AI Analysis**: GPT-4 analyzes the task data to calculate team velocity, identify at-risk tasks (close to deadline), spot bottlenecks, and generate actionable items for the manager.
-
-3. **Manager Report**: A comprehensive daily health report is emailed to the project manager.
-
-
-## 🚀 How to Use
-
-
-### Prerequisites
-
-
-- n8n instance (self-hosted or cloud)
-
-- OpenAI API key
-
-- Google Sheets account
-
-- Slack workspace
-
-- Email account (SMTP)
-
-
-### Setup Steps
-
-
-1. **Import Workflow**
-
-   - Open n8n and import `workflow.json`.
-
-
-2. **Configure Webhook**
-
-   - Copy the production URL for the `Task Request Webhook`.
-
-   - Use this URL in your frontend forms, Zapier, or testing tools to send JSON payloads containing `request_text` and `requester`.
-
-
-3. **Configure Google Sheets**
-
-   - Connect your Google Sheets OAuth2 account.
-
-   - Update `YOUR_GOOGLE_SHEET_ID` in all Google Sheets nodes.
-
-   - Create two sheets with the following columns:
-
-     - **"TeamMembers"**: name, email, slack_id, skills (comma-separated), current_hours (number).
-
-     - **"Tasks"**: task_id, title, description, priority, estimated_hours, assigned_to, status, created_at, deadline.
-
-
-4. **Configure OpenAI**
-
-   - Connect your OpenAI API credentials to both AI nodes.
-
-
-5. **Configure Slack & Email**
-
-   - Connect your Slack API and update the channel name (default: `#project-updates`).
-
-   - Update `pm-bot@yourcompany.com` and `project-manager@yourcompany.com` with your actual email addresses.
-
-
-6. **Activate Workflow**
-
-   - Toggle the workflow to "Active".
-
-
-## 🔐 Credentials Required
-
-
-- **OpenAI API**: OpenAI API key
-
-- **Google Sheets OAuth2**: Google Sheets API access
-
-- **Slack API**: Slack Bot Token
-
-- **SMTP Email**: Email sending credentials
-
-
-## 💡 Use Cases
-
-
-- **Software Development Teams**: Automatically assign bugs and features to developers based on their tech stack and current sprint load.
-
-- **Marketing Agencies**: Distribute content and design tasks to creatives based on their availability.
-
-- **IT Support**: Route incoming support tickets to the right technician automatically.
-
-- **Remote Teams**: Keep distributed teams aligned with automated daily health checks.
-
-
-##  Customization Ideas
-
-
-- **Jira/Asana Integration**: Replace Google Sheets with HTTP Request nodes to interact directly with Jira or Asana APIs.
-
-- **Time Tracking**: Integrate with tools like Toggl or Harvest to automatically update the `current_hours` in the TeamMembers sheet.
-
-- **Automated Stand-ups**: Add a morning trigger that asks team members via Slack for their daily updates and feeds them back into the task system.
-
-- **Budget Tracking**: Add fields for hourly rates and calculate the financial burn rate of the project automatically.
-
-
-##  Notes
-
-
-- **Workload Balancing**: The current logic assigns tasks to the person with the lowest hours. You can modify the Code Node to implement round-robin or skill-weighted allocation.
-
-- **AI Parsing**: The quality of task creation depends heavily on the clarity of the `request_text`. Encourage users to provide detailed descriptions.
-
-
-## 🐛 Troubleshooting
-
-
-**Issue**: Webhook not receiving data
-
-- **Solution**: Ensure the workflow is "Active" and you are using the Production URL.
-
-
-**Issue**: AI Task Parser failing
-
-- **Solution**: Check the OpenAI API key and ensure the incoming `request_text` is not empty.
-
-
-**Issue**: No eligible team member found
-
-- **Solution**: Ensure the "TeamMembers" sheet has data and the `skills` column matches the keywords generated by the AI parser.
-
-
-## 📄 License
-
-
-This workflow is provided as-is for educational and commercial use.
-
-
-## 🤝 Contributing
-
-
-Feel free to fork, modify, and improve this workflow for your specific project management needs.
-
-
-\---
-
-
-**Created for**: agentic-automation-lab
-
-**Exercise**: 17 - Smart Project Management with AI
-
-**Author**: Koroosh
-
-**Date**: 2026
+Created by **Koroosh** for [agentic-automation-lab](../) · 2026
